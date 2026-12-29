@@ -7,10 +7,17 @@ import { z } from 'zod'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { Effects } from '../src/app/effects.ts'
+import { Prompts } from '../src/app/prompts.ts'
 import { initializeRoleModel } from '../src/app/role-models.ts'
+import { Sessions } from '../src/app/sessions.ts'
 import { Store } from '../src/app/store.ts'
+import { workflowStepTools } from '../src/app/tools/executor.ts'
+import { HealthBoard } from '../src/infra/health.ts'
 import {
   ReportArgs,
   WorkflowCorruptError,
@@ -391,10 +398,14 @@ describe('report_step validation, model selection, and permission guards', () =>
     await ctx.systemPrompt.assemble()
     expect(await request()).toEqual(bound)
 
-    // Reload with matching selection succeeds without appending a duplicate selection event.
+    // Reload with matching selection succeeds without appending a duplicate selection event or duplicating request hooks.
     const countBefore = session.snapshotEvents().filter(e => e.type === 'model/selection').length
+    const onSpy = vi.spyOn(ctx, 'on')
+    await initializeRoleModel(ctx, agent, bound, { resolved: bound, enforceIdentity: true })
     await initializeRoleModel(ctx, agent, bound, { resolved: bound, enforceIdentity: true })
     expect(session.snapshotEvents().filter(e => e.type === 'model/selection').length).toBe(countBefore)
+    expect(onSpy.mock.calls.filter(([name]) => name === 'agent/request')).toHaveLength(0)
+    onSpy.mockRestore()
 
     // Manual switch away from bound identity: never overwritten, and blocks both reload and next request!
     const manual: ModelSelection = { provider: 'other', model: 'm2' }
@@ -407,5 +418,146 @@ describe('report_step validation, model selection, and permission guards', () =>
     await expect(request()).rejects.toThrow(/Workflow step model mismatch/)
     // The manual selection was NOT overwritten.
     expect(session.snapshotEvents().filter(e => e.type === 'model/selection').at(-1)?.data).toEqual(manual)
+  })
+
+  it('enforces real @deepseek-ai/dsh-tools restrict + guard for accept-edits, read-only, and post-submit sealing without danger-full-access', async () => {
+    const dir = tempDir('wf-real-tools-')
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+
+    const ran: string[] = []
+    for (const name of ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'skill', 'subagent']) {
+      ctx.tools.register({
+        name,
+        description: `Global ${name}`,
+        parameters: { type: 'object', properties: {} },
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+        execute: async () => { ran.push(name); return { ok: true, tool: name } },
+      })
+    }
+
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const board = new HealthBoard()
+    const effects = new Effects(store, board)
+    const prompts = new Prompts(store, () => 100_000, () => undefined, () => false)
+    const agents = new Map<string, Agent>()
+    const permissionSet = vi.fn()
+    const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }
+
+    ctx.reflect.provide('agents', agents)
+    ctx.reflect.provide('llm', { resolveCallConfig: vi.fn(async (v: unknown) => v) })
+    ctx.reflect.provide('sessionPersistence', persistence)
+    ctx.reflect.provide('permissionPresets', { set: permissionSet })
+    ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+    const scopedParent = await new Promise<Context>(resolve => { ctx.inject(['systemPrompt', 'tools'], child => { resolve(child) }) })
+    ctx.reflect.provide('sessionController', {
+      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+        const session = Session.create(SessionId(sessionId))
+        const agent = { id: session.id, session, status: 'running' as const } as unknown as Agent
+        Object.assign(agent, { ctx: createScope(scopedParent, agent).ctx })
+        agents.set(sessionId, agent)
+      }),
+      resolveAgent: vi.fn(async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }),
+      rename: vi.fn(async () => {}),
+    })
+
+    const plan = compile({
+      id: 'real-tools-wf',
+      source: 'feishu',
+      cap: 'accept-edits',
+      candidates: [
+        { agent: 'dsh', route: { provider: 'p1', model: 'coder' }, hints: ['coder'] },
+        { agent: 'dsh', route: { provider: 'p2', model: 'reviewer' }, hints: ['reviewer'] },
+      ],
+      yaml: BRANCH_YAML,
+    })
+    store.tickets.save({
+      id: 't-real', title: 'Real Tools', decisionId: 'd1', channels: [], undelivered: [], inputs: [],
+      createdAt: '2026-09-09T00:00:00.000Z', updatedAt: '2026-09-09T00:00:00.000Z',
+      mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'feishu', id: 'u1' }, scope: 'all' },
+      origin: { triggerId: 'tr1', triggerIds: ['tr1'] },
+      assignments: [{ id: 'a-real', state: 'running', createdAt: '2026-09-09T00:00:00.000Z', startedAt: '2026-09-09T00:00:00.000Z' }],
+    })
+    store.workflows.bind('t-real', plan)
+    const state1 = begin(plan.definition).state
+    store.workflows.insert({
+      ticketId: 't-real', assignmentId: 'a-real', plan, revision: 0, phase: 'executing', state: state1, startedAt: 1000, deadline: null, error: null,
+    })
+
+    const editBinding = {
+      ticketId: 't-real', assignmentId: 'a-real', step: 'build', round: 1, sessionId: 'wf-real-edit',
+      identity: { agent: 'dsh' as const, route: { provider: 'p1', model: 'coder' } }, permission: 'accept-edits' as const,
+    }
+    store.workflows.put({
+      assignmentId: 'a-real', step: 'build', round: 1, binding: editBinding, output: null, decision: null, review: 'none', routed: false, updatedAt: 1000,
+    })
+
+    const sessions = new Sessions({
+      context: ctx, store, prompts, effects, health: board.claim('models'), masterId: 'master-1',
+      lifetime: new AbortController().signal, closing: () => false, environment: () => [],
+      tools: () => [],
+      workflowTools: (_agent, _ticket, binding) => workflowStepTools({
+        resources: {} as never,
+        workflow: {
+          report: () => {
+            const current = store.workflows.get('a-real')!
+            store.workflows.put({ ...store.workflows.attempt('a-real', 1)!, output: { note: 'done' }, updatedAt: 2000 })
+            store.workflows.save({ ...current, phase: 'submitted' }, current.revision)
+            return { accepted: true }
+          },
+        },
+      }, binding),
+    })
+
+    try {
+      const editAgent = await sessions.ensure(editBinding.sessionId, dir, 'Build', 'worker', { binding: editBinding })
+      // Workflow steps must never escalate to danger-full-access.
+      expect(permissionSet).not.toHaveBeenCalled()
+
+      // Real ToolRuntime execution on accept-edits step: read/write/edit succeed without approval, bash/skill/subagent denied!
+      let seq = 0
+      const exec = (agent: Agent, name: string, args: Record<string, unknown> = {}) =>
+        agent.ctx.tools.execute({ callId: ToolCallId(`call-${++seq}`), name, arguments: args, agent, signal: new AbortController().signal })
+
+      expect((await exec(editAgent, 'read')).isError).toBe(false)
+      expect((await exec(editAgent, 'write')).isError).toBe(false)
+      expect((await exec(editAgent, 'edit')).isError).toBe(false)
+      expect((await exec(editAgent, 'bash')).isError).toBe(true)
+      expect((await exec(editAgent, 'skill')).isError).toBe(true)
+      expect((await exec(editAgent, 'subagent')).isError).toBe(true)
+      expect(ran).toEqual(['read', 'write', 'edit'])
+
+      // Submitting report_step succeeds and IMMEDIATELY seals write/edit/read on real ToolRuntime!
+      expect((await exec(editAgent, 'report_step', { note: 'done' })).isError).toBe(false)
+      const afterWrite = await exec(editAgent, 'write')
+      const afterRead = await exec(editAgent, 'read')
+      expect(afterWrite.isError).toBe(true)
+      expect(afterRead.isError).toBe(true)
+      expect(ran).toEqual(['read', 'write', 'edit'])
+
+      // Round 2 (read-only review step): read/glob/grep succeed; write/edit/bash denied on real ToolRuntime!
+      const state2 = advance(plan.definition, state1, { kind: 'reported', report: { step: 'build', round: 1 } }).state
+      store.workflows.put({ ...store.workflows.attempt('a-real', 1)!, routed: true, updatedAt: 2100 })
+      const cur = store.workflows.get('a-real')!
+      store.workflows.save({ ...cur, phase: 'executing', state: state2 }, cur.revision)
+      const roBinding = {
+        ticketId: 't-real', assignmentId: 'a-real', step: 'review', round: 2, sessionId: 'wf-real-ro',
+        identity: { agent: 'dsh' as const, route: { provider: 'p2', model: 'reviewer' } }, permission: 'read-only' as const,
+      }
+      store.workflows.put({
+        assignmentId: 'a-real', step: 'review', round: 2, binding: roBinding, output: null, decision: null, review: 'none', routed: false, updatedAt: 2200,
+      })
+      const roAgent = await sessions.ensure(roBinding.sessionId, dir, 'Review', 'worker', { binding: roBinding })
+      expect((await exec(roAgent, 'read')).isError).toBe(false)
+      expect((await exec(roAgent, 'glob')).isError).toBe(false)
+      expect((await exec(roAgent, 'write')).isError).toBe(true)
+      expect((await exec(roAgent, 'edit')).isError).toBe(true)
+      expect((await exec(roAgent, 'bash')).isError).toBe(true)
+    } finally {
+      sessions.dispose()
+      store.close()
+    }
   })
 })

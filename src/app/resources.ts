@@ -113,7 +113,7 @@ const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
 function activeTicketSessionId(store: ResourceHost['store'], ticketId: string): string | undefined {
-  if (store.workflows?.plan(ticketId)) {
+  if (store.workflows?.isBound(ticketId)) {
     const ticket = store.tickets.get(ticketId)
     const active = ticket && (runningAssignment(ticket) ?? ticket.assignments.at(-1))
     return (active ? store.workflows.latestSessionForAssignment(active.id) : undefined)

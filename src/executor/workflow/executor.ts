@@ -85,8 +85,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private readonly inflight = new Set<string>()
   /** Session IDs that accepted a step turn and have not yet finished idle + background cleanup. */
   private readonly liveTurns = new Map<string, StepBinding>()
-  /** Initial step prompt message IDs observed in `user/message` session events (keyed by `${sessionId}:${messageId}`). */
-  private readonly consumedPrompts = new Set<string>()
+  /** Initial step prompt message IDs observed in `user/message` session events, grouped by `assignmentId` for O(1) cleanup. */
+  private readonly consumedPrompts = new Map<string, Set<string>>()
   /** Tracked async event handler tasks awaited during `shutdown()`. */
   private readonly tasks = new Set<Promise<void>>()
   private readonly now: () => number
@@ -111,7 +111,17 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   /** Synchronous `Executor.start`: inserts the initial `queued` workflow run once and enqueues its `workflow` effect. */
   start(ticket: Ticket, assignment: Assignment): void {
     const { store } = this.host
-    const plan = store.workflows.plan(ticket.id)
+    let plan
+    try {
+      plan = store.workflows.plan(ticket.id)
+    } catch (error) {
+      if (error instanceof WorkflowCorruptError) {
+        // Defer corruption isolation to the async `workflow` effect so Engine's creation/retry transaction completes cleanly.
+        this.host.effects.enqueue('workflow', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
+        return
+      }
+      throw error
+    }
     if (!plan) throw new Error(`Ticket ${ticket.id} has no workflow binding`)
     const existing = store.workflows.get(assignment.id)
     if (!existing) {
@@ -159,12 +169,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     }
     const sessionIds = store.workflows.sessions(assignment.id)
     store.afterCommit(() => {
-      this.clearDeadline(assignment.id)
-      const controller = this.controllers.get(assignment.id)
-      if (controller) {
-        this.controllers.delete(assignment.id)
-        controller.abort(new Error(reason || 'stopped'))
-      }
+      this.releaseRun(assignment.id, reason || 'stopped')
       this.trackStop(ticket.id, this.cleanupSessions(sessionIds, reason || 'stopped', false))
     })
   }
@@ -447,16 +452,23 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   /** Subscribe to DSH agent and session events for `wf-*` step sessions. */
   install(): void {
     const ctx = this.host.context
+    this.disposers.push(ctx.on('agent/disposed', ({ agent }) => {
+      if (isWorkflowSessionId(agent.id)) this.liveTurns.delete(agent.id)
+    }))
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       if (!isWorkflowSessionId(agent.id) || this.host.closing()) return
       const binding = this.safeSessionBinding(agent.id)
-      if (!binding) return
+      if (!binding) {
+        if (status !== 'running') this.liveTurns.delete(agent.id)
+        return
+      }
       if (status === 'running') {
         this.liveTurns.set(agent.id, binding)
         return
       }
-      if (status !== 'idle' || cancelled.delete(agent)) return
+      if (status !== 'idle') return
       this.liveTurns.delete(agent.id)
+      if (cancelled.delete(agent)) return
       void this.trackTask(this.onStepIdle(binding, agent))
     }))
     this.disposers.push(ctx.on('session/event', (session, event) => {
@@ -465,7 +477,12 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       const binding = this.safeSessionBinding(session.id)
       if (!binding) return
       const message = event.data
-      this.consumedPrompts.add(`${session.id}:${message.id}`)
+      let seen = this.consumedPrompts.get(binding.assignmentId)
+      if (!seen) {
+        seen = new Set()
+        this.consumedPrompts.set(binding.assignmentId, seen)
+      }
+      seen.add(`${session.id}:${message.id}`)
       void this.trackTask(Promise.resolve().then(() => {
         const read = this.host.store.tickets.get(binding.ticketId)?.inputs
           .filter(input => input.kind === 'trigger' && !input.readAt && this.host.sessions.promptedId(input.id) === message.id)
@@ -550,21 +567,29 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
     // Re-queue open bound tickets with a pending latest assignment that has no run row yet.
     for (const ticket of store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (!store.workflows.isBound(ticket.id)) continue
+      const latest = latestAssignment(ticket)
+      if (!latest || seenAssignments.has(latest.id)) continue
       let plan
       try { plan = store.workflows.plan(ticket.id) }
       catch (error) {
         if (error instanceof WorkflowCorruptError) {
-          const latest = latestAssignment(ticket)
-          if (latest) this.isolateCorrupt(ticket.id, latest.id, error)
+          this.isolateCorrupt(ticket.id, latest.id, error)
           continue
         }
         throw error
       }
       if (!plan) continue
-      const latest = latestAssignment(ticket)
-      if (!latest || seenAssignments.has(latest.id)) continue
       if (latest.state === 'pending' && !waitsForPerson(ticket)) {
-        const existing = store.workflows.get(latest.id)
+        let existing: Run | undefined
+        try { existing = store.workflows.get(latest.id) }
+        catch (error) {
+          if (error instanceof WorkflowCorruptError) {
+            this.isolateCorrupt(ticket.id, latest.id, error)
+            continue
+          }
+          throw error
+        }
         if (!existing) store.atomic(() => { this.start(ticket, latest) })
       }
     }
@@ -601,6 +626,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     await until(stopAll(), undefined, SHUTDOWN_STOP_MS)
     this.inflight.clear()
     this.liveTurns.clear()
+    this.consumedPrompts.clear()
   }
 
   /** Unsubscribe event listeners and clear in-memory timers. */
@@ -608,6 +634,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
+    this.controllers.clear()
+    this.consumedPrompts.clear()
   }
 
   /** Distinct ticket IDs currently occupying a worker slot in `WorkflowExecutor` (input/review waits hold none). */
@@ -615,7 +643,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     const ids = new Set<string>(this.inflight)
     for (const [sessionId, binding] of this.liveTurns) {
       const agent = this.host.context.agents.get(sessionId as SessionId)
-      if (!agent || agent.status === 'running') ids.add(binding.ticketId)
+      if (agent?.status === 'running') ids.add(binding.ticketId)
+      else if (!agent) this.liveTurns.delete(sessionId)
     }
     for (const ticket of this.host.store.tickets.open()) {
       const running = runningAssignment(ticket)
@@ -649,6 +678,10 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     let run: Run | undefined
     try {
       run = store.workflows.get(assignmentId)
+      if (!run && store.workflows.isBound(ticketId)) {
+        // Validate the bound plan so a corrupted `workflow_bindings.plan` isolates cleanly here.
+        store.workflows.plan(ticketId)
+      }
     } catch (error) {
       if (error instanceof WorkflowCorruptError) {
         this.isolateCorrupt(ticketId, assignmentId, error)
@@ -781,7 +814,10 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       const resolvedCandidates: { candidate: Candidate; selection: ModelSelection }[] = []
       for (const item of before.run.plan.candidates) {
         signal.throwIfAborted()
-        const selection = await resolveRoleModel(this.host.context, item.route)
+        const resolved = await until(resolveRoleModel(this.host.context, item.route), signal)
+        signal.throwIfAborted()
+        if (resolved === false) return
+        const selection = resolved
         resolvedCandidates.push({
           candidate: {
             agent: item.agent,
@@ -795,6 +831,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           selection,
         })
       }
+      if (!checkLive()) return
       const picked = selectExecutor(step, before.run.state.completed, identities, resolvedCandidates.map(entry => entry.candidate))
       if (!picked.ok) {
         const reason = picked.reason === 'missing_review'
@@ -1167,7 +1204,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         `wf:${run.assignmentId}:${turn.round}:unhandled-human`,
         resultRelay(updated, 'blocked', reason).text,
       )
-      store.afterCommit(() => { this.clearDeadline(run.assignmentId) })
+      store.afterCommit(() => { this.releaseRun(run.assignmentId) })
       return
     }
 
@@ -1208,7 +1245,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     } else {
       store.workflows.save({ ...run, phase: 'aborted', state: transition.state, error: summary }, run.revision)
     }
-    store.afterCommit(() => { this.clearDeadline(run.assignmentId) })
+    store.afterCommit(() => { this.releaseRun(run.assignmentId) })
   }
 
   private async expireRun(ticketId: string, assignmentId: string): Promise<void> {
@@ -1231,14 +1268,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       const updated = this.host.engine.report(ticketId, { state: 'blocked', summary: reason, question: null })
       this.host.sessions.relay(`wf:${assignmentId}:expired`, resultRelay(updated, 'blocked', reason).text)
       sessionIds = store.workflows.sessions(assignmentId)
-      store.afterCommit(() => {
-        this.clearDeadline(assignmentId)
-        const controller = this.controllers.get(assignmentId)
-        if (controller) {
-          this.controllers.delete(assignmentId)
-          controller.abort(new Error(reason))
-        }
-      })
+      store.afterCommit(() => { this.releaseRun(assignmentId, reason) })
       return true
     })
     if (expired && sessionIds.length) {
@@ -1257,7 +1287,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         this.host.store.workflows.save({ ...run, phase: 'blocked', error: reason }, run.revision)
         const updated = this.host.engine.report(ticketId, { state: 'blocked', summary: reason, question: null })
         this.host.sessions.relay(`wf:${assignmentId}:${run.revision}:blocked`, resultRelay(updated, 'blocked', reason).text)
-        this.host.store.afterCommit(() => { this.clearDeadline(assignmentId) })
+        this.host.store.afterCommit(() => { this.releaseRun(assignmentId) })
       })
     } catch (error) {
       if (error instanceof WorkflowConflictError) return
@@ -1276,7 +1306,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         this.host.store.workflows.save({ ...run, phase: 'failed', error: reason }, run.revision)
         const updated = this.host.engine.report(ticketId, { state: 'failed', summary: reason, question: null })
         this.host.sessions.relay(`wf:${assignmentId}:${run.revision}:failed`, resultRelay(updated, 'failed', reason).text)
-        this.host.store.afterCommit(() => { this.clearDeadline(assignmentId) })
+        this.host.store.afterCommit(() => { this.releaseRun(assignmentId) })
       })
     } catch (error) {
       if (error instanceof WorkflowConflictError) return
@@ -1296,6 +1326,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           const updated = this.host.engine.report(ticketId, { state: 'failed', summary, question: null })
           this.host.sessions.relay(`wf:${assignmentId}:corrupt`, resultRelay(updated, 'failed', summary).text)
         }
+        this.host.store.afterCommit(() => { this.releaseRun(assignmentId, summary) })
       })
     } catch {
       // Do not propagate corruption from one ticket to other tickets.
@@ -1326,7 +1357,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     // Confirm the initial step message was actually taken into session history before failing an unreported idle turn.
     const requestId = `wf:${binding.assignmentId}:${binding.round}`
     const promptMsgId = this.host.sessions.promptedId(requestId)
-    const consumed = this.consumedPrompts.has(`${binding.sessionId}:${promptMsgId}`)
+    const consumed = (this.consumedPrompts.get(binding.assignmentId)?.has(`${binding.sessionId}:${promptMsgId}`) ?? false)
       || agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === promptMsgId)
     if (!consumed) return
 
@@ -1501,6 +1532,14 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private signalFor(assignmentId: string): AbortSignal {
     let controller = this.controllers.get(assignmentId)
     if (!controller) {
+      let live = false
+      try {
+        const phase = this.host.store.workflows.get(assignmentId)?.phase
+        live = phase !== undefined && isLivePhase(phase)
+      } catch {
+        live = false
+      }
+      if (!live) return AbortSignal.abort(new Error(`Workflow assignment "${assignmentId}" is no longer live`))
       controller = new AbortController()
       this.controllers.set(assignmentId, controller)
     }
@@ -1535,6 +1574,17 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       clearTimeout(timer)
       this.timers.delete(assignmentId)
     }
+  }
+
+  /** Release all in-memory tracking (timer, AbortController, consumed prompt set) when an assignment reaches a terminal phase. */
+  private releaseRun(assignmentId: string, abortReason?: string): void {
+    this.clearDeadline(assignmentId)
+    const controller = this.controllers.get(assignmentId)
+    if (controller) {
+      this.controllers.delete(assignmentId)
+      if (abortReason !== undefined) controller.abort(new Error(abortReason))
+    }
+    this.consumedPrompts.delete(assignmentId)
   }
 
   private safeSessionBinding(sessionId: string): StepBinding | undefined {

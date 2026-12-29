@@ -35,6 +35,9 @@ function modelMismatchError(actual: Pick<ModelSelection, 'provider' | 'model' | 
   return new Error(`Workflow step model mismatch: session selected ${fmt(actual)}, expected bound identity ${fmt(expected)}; re-select ${fmt(expected)} before continuing`)
 }
 
+/** Agents that already have an identity-enforcement `agent/request` hook attached, preventing duplicates across repeated `ensure()` calls. */
+const enforcedAgents = new WeakSet<Agent>()
+
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
   const value = await ctx.llm.resolveCallConfig({ provider: model.provider, model: model.model,
@@ -51,14 +54,17 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     if (options.enforceIdentity) {
       const expected = options.resolved ?? await resolveRoleModel(ctx, model!)
       if (!sameModelSelection(existing, expected)) throw modelMismatchError(existing, expected)
-      agent.ctx.effect(() => {
-        const dispose = agent.ctx.on('agent/request', async (_payload, next) => {
-          const result = await next()
-          if (!sameModelSelection(result, expected)) throw modelMismatchError(result, expected)
-          return result
-        }, { prepend: true })
-        return () => dispose()
-      })
+      if (!enforcedAgents.has(agent)) {
+        enforcedAgents.add(agent)
+        agent.ctx.effect(() => {
+          const dispose = agent.ctx.on('agent/request', async (_payload, next) => {
+            const result = await next()
+            if (!sameModelSelection(result, expected)) throw modelMismatchError(result, expected)
+            return result
+          }, { prepend: true })
+          return () => { enforcedAgents.delete(agent); dispose() }
+        })
+      }
     }
     return
   }
@@ -67,6 +73,7 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
   agent.session.append('model/selection', selected)
   let initial = true
   let assembled: ModelSelection | undefined
+  if (options.enforceIdentity) enforcedAgents.add(agent)
   agent.ctx.effect(() => {
     const disposers = [
       agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
@@ -90,7 +97,10 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
         if (session === agent.session && (event.type === 'request/header' || event.type === 'model/selection')) initial = false
       }),
     ]
-    return () => disposers.forEach(dispose => dispose())
+    return () => {
+      if (options.enforceIdentity) enforcedAgents.delete(agent)
+      disposers.forEach(dispose => dispose())
+    }
   })
   await ctx.sessionPersistence.flush()
 }

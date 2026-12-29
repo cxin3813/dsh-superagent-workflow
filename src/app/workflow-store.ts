@@ -42,6 +42,11 @@ export class SqliteWorkflowStore implements WorkflowStore {
       .run(ticketId, plan.id, serializePlan(plan))
   }
 
+  /** Fast non-throwing check for whether `ticketId` has a row in `workflow_bindings` (never parses JSON). */
+  isBound(ticketId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM workflow_bindings WHERE ticket_id = ?').get(ticketId) !== undefined
+  }
+
   /** Read the bound workflow `Plan` for `ticketId`, or `undefined` when unbound. */
   plan(ticketId: string): Plan | undefined {
     const row = this.db.prepare('SELECT workflow_id, plan FROM workflow_bindings WHERE ticket_id = ?').get(ticketId)

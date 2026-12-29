@@ -607,13 +607,232 @@ steps:
       expect(String(cur.body.error)).toContain('without calling report_step')
     })
 
-    // Corrupt row isolation: corrupt one run's state JSON, verify resume isolates that ticket without crashing healthy tickets.
-    const t2 = await h.acceptedTicket(feishu('2', '@bot 损坏隔离测试'))
-    const a2 = latestAssignment(t2.ticket)!.id
-    h.runtime.store.db.prepare("UPDATE workflow_runs SET state = '{\"status\":{\"kind\":\"running\"},\"rounds\":1,\"batch\":[],\"received\":[],\"completed\":[],\"backs\":[]}' WHERE assignment_id = ?").run(a2)
+    // Corrupt row isolation: keep a healthy workflow ticket AND a regular GitHub DSH ticket running alongside a corrupted workflow ticket.
+    const healthyWf = await h.acceptedTicket(feishu('2', '@bot 健康工作流票'))
+    const ghTrig = githubIssue('7', '健康普通票')
+    h.runtime.receive(ghTrig)
+    await h.runtime.idle()
+    const ghAcc = await h.route({ kind: 'accept', trigger_id: ghTrig.id, title: 'Healthy GH', worktree_name: 'healthy-gh', acknowledgement: '收到。' })
+    const ghId = (ghAcc.ticket as { ticket_id: string }).ticket_id
+    await vi.waitFor(() => expect(h.agents.has(`worker-${ghId}`)).toBe(true))
+
+    const corruptWf = await h.acceptedTicket(feishu('3', '@bot 损坏隔离测试'))
+    const aCorrupt = latestAssignment(corruptWf.ticket)!.id
+    h.runtime.store.db.prepare("UPDATE workflow_runs SET state = '{\"status\":{\"kind\":\"running\"},\"rounds\":1,\"batch\":[],\"received\":[],\"completed\":[],\"backs\":[]}' WHERE assignment_id = ?").run(aCorrupt)
+
     await h.runtime.workflow.resume()
-    expect(h.runtime.store.tickets.get(t2.ticket.id)!.assignments.at(-1)?.report?.state).toBe('failed')
-    expect(h.runtime.store.db.prepare('SELECT phase FROM workflow_runs WHERE assignment_id = ?').get(a2)).toEqual({ phase: 'failed' })
+    // Corrupted ticket is isolated and marked failed.
+    expect(h.runtime.store.tickets.get(corruptWf.ticket.id)!.assignments.at(-1)?.report?.state).toBe('failed')
+    expect(h.runtime.store.db.prepare('SELECT phase FROM workflow_runs WHERE assignment_id = ?').get(aCorrupt)).toEqual({ phase: 'failed' })
+    // Healthy workflow ticket still has its valid state, can be retried/advanced, and regular DSH ticket keeps working normally!
+    expect(liveTicket(h.runtime.store.tickets.get(ghId)!)).toBe(true)
+    expect(h.agents.has(`worker-${ghId}`)).toBe(true)
+    // Healthy workflow ticket was in `executing` during resume (marked failed by crash semantics), so verify it can explicitly retry & finish `done`!
+    expect((await h.api('POST', `tickets/${healthyWf.ticket.id}/retry`)).status).toBe(200)
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${healthyWf.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    const healthySession = ((await h.api('GET', `tickets/${healthyWf.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
+    expect(await h.runTool(healthySession, 'report_step', { note: '健康票完成' })).toEqual({ accepted: true })
+    h.idleAgent(healthySession)
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${healthyWf.ticket.id}/workflow`)).body.phase).toBe('done'))
+  })
+
+  it('isolates a corrupted workflow_bindings.plan row so Runtime startup, DSH tickets, and healthy workflows keep running', async () => {
+    const sharedDir = mkdtempSync(join(tmpdir(), 'wf-corrupt-binding-'))
+    dirs.push(sharedDir)
+
+    const simpleYaml = 'format: 2\nname: Simple\ndescription: D\nsteps:\n  - id: s1\n    name: S1\n    mode: input\n    prompt: P\n    next: done\n'
+    const h1 = await startRuntime({
+      directory: sharedDir,
+      keepDirectory: true,
+      workflows: [{ id: 'simple-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: simpleYaml }],
+    })
+
+    const badTicket = await h1.acceptedTicket(feishu('1', '@bot 绑定损坏票'))
+    const goodTicket = await h1.acceptedTicket(feishu('2', '@bot 正常绑定票'))
+    await h1.stop()
+
+    // Directly corrupt `workflow_bindings.plan` for `badTicket` with valid JSON that violates WorkflowSchema!
+    const db = new Store(join(sharedDir, 'orchestrator.sqlite'))
+    db.db.prepare("UPDATE workflow_bindings SET plan = '{\"corrupt\":true}' WHERE ticket_id = ?").run(badTicket.ticket.id)
+    db.close()
+
+    // Restart Runtime: MUST start cleanly without throwing!
+    const h2 = await startRuntime({ directory: sharedDir })
+    hosts.push(h2)
+    await h2.runtime.pump()
+
+    // Corrupted binding ticket is isolated as failed.
+    expect(h2.runtime.store.tickets.get(badTicket.ticket.id)!.assignments.at(-1)?.report?.state).toBe('failed')
+    expect(h2.runtime.store.db.prepare('SELECT phase FROM workflow_runs WHERE assignment_id = ?').get(latestAssignment(badTicket.ticket)!.id)).toEqual({ phase: 'failed' })
+
+    // Healthy workflow ticket remains intact and completable!
+    const goodView = await h2.api('GET', `tickets/${goodTicket.ticket.id}/workflow`)
+    expect(goodView.status).toBe(200)
+    expect(goodView.body.phase).toBe('input')
+    expect((await h2.api('POST', `tickets/${goodTicket.ticket.id}/workflow`, {
+      assignment_id: String(goodView.body.assignment_id), step: 's1', round: 1, revision: Number(goodView.body.revision), action: 'input', value: 'ok',
+    })).status).toBe(200)
+    expect((await h2.api('GET', `tickets/${goodTicket.ticket.id}/workflow`)).body.phase).toBe('done')
+
+    // Regular GitHub DSH ticket can still be accepted, launched, and counted in WorkerSlots without throwing!
+    const gh = githubIssue('9', '正常普通单')
+    h2.runtime.receive(gh)
+    await h2.runtime.idle()
+    const ghRes = await h2.route({ kind: 'accept', trigger_id: gh.id, title: 'Normal DSH', worktree_name: 'normal-dsh', acknowledgement: '收到。' })
+    const ghId = (ghRes.ticket as { ticket_id: string }).ticket_id
+    await vi.waitFor(() => expect(h2.agents.has(`worker-${ghId}`)).toBe(true))
+    expect(h2.runtime.executor.activeCount()).toBe(1)
+  })
+
+  it('handles cancellation across executing, submitted, input/review waits, model resolution, and retry cleanup serialization', async () => {
+    const modelGate = { gate: undefined as PromiseWithResolvers<void> | undefined }
+    const h = await startRuntime({
+      workflows: [{ id: 'cancel-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
+      resolveModel: async value => {
+        if (modelGate.gate) await modelGate.gate.promise
+        return value
+      },
+    })
+    hosts.push(h)
+
+    // (c1) Cancel during `input` wait point: POST decision returns 409 and no session is created.
+    const tInput = await h.acceptedTicket(feishu('1', '@bot 输入点取消'))
+    const vInput = await h.api('GET', `tickets/${tInput.ticket.id}/workflow`)
+    expect(vInput.body.phase).toBe('input')
+    h.runtime.engine.stopTicket(tInput.ticket.id, 'cancelled at input')
+    await h.runtime.idle()
+    expect((await h.api('GET', `tickets/${tInput.ticket.id}/workflow`)).body.phase).toBe('aborted')
+    expect((await h.api('POST', `tickets/${tInput.ticket.id}/workflow`, {
+      assignment_id: String(vInput.body.assignment_id), step: 'scope', round: 1, revision: Number(vInput.body.revision), action: 'input', value: '仅后端',
+    })).status).toBe(409)
+    expect([...h.agents.keys()].filter(id => id.startsWith('wf-'))).toEqual([])
+
+    // (a) Cancel during `executing`: cancels agent, kills background jobs, frees slot, rejects late report_step with no relay or next round.
+    const tExec = await h.acceptedTicket(feishu('2', '@bot 执行中取消'))
+    const vExec0 = await h.api('GET', `tickets/${tExec.ticket.id}/workflow`)
+    await h.api('POST', `tickets/${tExec.ticket.id}/workflow`, {
+      assignment_id: String(vExec0.body.assignment_id), step: 'scope', round: 1, revision: Number(vExec0.body.revision), action: 'input', value: '仅后端',
+    })
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tExec.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    const vExec1 = await h.api('GET', `tickets/${tExec.ticket.id}/workflow`)
+    const execSession = (vExec1.body.current as { session_id: string }).session_id
+    const jobId = h.jobs.run(execSession, 'dev-server')
+    expect(h.runtime.executor.activeCount()).toBe(1)
+
+    const masterRelaysBeforeStop = h.relays(h.runtime.masterId).length
+    h.runtime.engine.stopTicket(tExec.ticket.id, 'cancelled while executing')
+    await vi.waitFor(() => expect(h.runtime.executor.activeCount()).toBe(0))
+    expect(h.agents.get(execSession)!.cancel).toHaveBeenCalled()
+    expect(h.jobs.service.kill).toHaveBeenCalledWith(jobId, execSession, 'cancelled while executing')
+    expect((await h.api('GET', `tickets/${tExec.ticket.id}/workflow`)).body.phase).toBe('aborted')
+
+    // Late report_step from stopped session is refused, creates no round 3, and sends no relay.
+    expect(await h.runTool(execSession, 'report_step', { note: 'too late' })).toMatchObject({ accepted: false })
+    expect(h.runtime.store.workflows.attempts(String(vExec0.body.assignment_id)).map(a => a.round)).toEqual([1, 2])
+    expect(h.relays(h.runtime.masterId).length).toBe(masterRelaysBeforeStop)
+
+    // (b) Cancel after `submitted` and BEFORE settlement: idling afterwards must NOT advance to next step (`review`).
+    const tSub = await h.acceptedTicket(feishu('3', '@bot 已提交未结算取消'))
+    const vSub0 = await h.api('GET', `tickets/${tSub.ticket.id}/workflow`)
+    await h.api('POST', `tickets/${tSub.ticket.id}/workflow`, {
+      assignment_id: String(vSub0.body.assignment_id), step: 'scope', round: 1, revision: Number(vSub0.body.revision), action: 'input', value: '全栈',
+    })
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tSub.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    const vSub1 = await h.api('GET', `tickets/${tSub.ticket.id}/workflow`)
+    const subSession = (vSub1.body.current as { session_id: string }).session_id
+    expect(await h.runTool(subSession, 'report_step', { note: '刚提交' })).toEqual({ accepted: true })
+    expect((await h.api('GET', `tickets/${tSub.ticket.id}/workflow`)).body.phase).toBe('submitted')
+    h.runtime.engine.stopTicket(tSub.ticket.id, 'cancelled before settle')
+    h.idleAgent(subSession)
+    await h.runtime.idle()
+    expect((await h.api('GET', `tickets/${tSub.ticket.id}/workflow`)).body.phase).toBe('aborted')
+    expect(h.runtime.store.workflows.attempts(String(vSub0.body.assignment_id)).map(a => a.step)).toEqual(['scope', 'build'])
+
+    // (c2) Cancel during `review` wait point: approve & send_back return 409, no new session created.
+    const tRev = await h.acceptedTicket(feishu('4', '@bot 审阅点取消'))
+    const vRev0 = await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)
+    const revAssign = String(vRev0.body.assignment_id)
+    await h.api('POST', `tickets/${tRev.ticket.id}/workflow`, {
+      assignment_id: revAssign, step: 'scope', round: 1, revision: Number(vRev0.body.revision), action: 'input', value: '仅后端',
+    })
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    const buildSess = ((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
+    await h.runTool(buildSess, 'report_step', { note: 'build ok' })
+    h.idleAgent(buildSess)
+    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('review'))
+    const revSess = ((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
+    await h.runTool(revSess, 'report_step', { outcome: '通过', document: '# ok' })
+    h.idleAgent(revSess)
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.phase).toBe('review'))
+    const vAtReview = await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)
+    const agentCountBefore = h.agents.size
+    h.runtime.engine.stopTicket(tRev.ticket.id, 'cancelled at review')
+    await h.runtime.idle()
+    expect((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.phase).toBe('aborted')
+    expect((await h.api('POST', `tickets/${tRev.ticket.id}/workflow`, {
+      assignment_id: revAssign, step: 'review', round: 3, revision: Number(vAtReview.body.revision), action: 'approve',
+    })).status).toBe(409)
+    expect((await h.api('POST', `tickets/${tRev.ticket.id}/workflow`, {
+      assignment_id: revAssign, step: 'review', round: 3, revision: Number(vAtReview.body.revision), action: 'send_back', outcome: '返工', comment: 'no',
+    })).status).toBe(409)
+    expect(h.agents.size).toBe(agentCountBefore)
+
+    // (d) Retry while old `wf-*` session cleanup is still pending: new assignment waits (`waitStopping`) before starting its step!
+    const tRetry = await h.acceptedTicket(feishu('5', '@bot 重试清理串行化'))
+    const vR0 = await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)
+    await h.api('POST', `tickets/${tRetry.ticket.id}/workflow`, {
+      assignment_id: String(vR0.body.assignment_id), step: 'scope', round: 1, revision: Number(vR0.body.revision), action: 'input', value: '仅后端',
+    })
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    const oldSession = ((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
+    // Mark the running step failed (making ticket retryable) while holding the old agent's whenIdle() on a controllable gate!
+    const cleanupGate = Promise.withResolvers<void>()
+    const oldAgent = h.agents.get(oldSession)!
+    Object.defineProperty(oldAgent, 'whenIdle', { value: () => cleanupGate.promise, configurable: true })
+    oldAgent.cancel.mockImplementation(() => { /* stay non-idle until cleanupGate resolves */ })
+    h.ctx.emit('agent/error', { agent: oldAgent, error: new Error('step failed') } as never)
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.phase).toBe('failed'))
+
+    // Trigger retry -> advances new assignment through input -> enters `build` which MUST wait for `cleanupGate`!
+    expect((await h.api('POST', `tickets/${tRetry.ticket.id}/retry`)).status).toBe(200)
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.phase).toBe('input'))
+    const vRNew = await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)
+    const newAssignId = String(vRNew.body.assignment_id)
+    expect(newAssignId).not.toBe(vR0.body.assignment_id)
+    await h.api('POST', `tickets/${tRetry.ticket.id}/workflow`, {
+      assignment_id: newAssignId, step: 'scope', round: 1, revision: Number(vRNew.body.revision), action: 'input', value: '仅后端',
+    })
+    // Wait several microtasks: while old cleanup is still running, the new assignment MUST stay `queued` with NO new wf-* session!
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    expect((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.phase).toBe('queued')
+    expect(h.runtime.store.workflows.sessions(newAssignId)).toEqual([])
+
+    // Release old cleanup gate -> new assignment proceeds and creates its fresh wf-* session cleanly!
+    cleanupGate.resolve()
+    await vi.waitFor(async () => expect((await h.api('GET', `tickets/${tRetry.ticket.id}/workflow`)).body.phase).toBe('executing'))
+    expect(h.runtime.store.workflows.sessions(newAssignId)).toHaveLength(1)
+
+    // (e) Cancellation during model resolution aborts immediately without waiting for hanging `resolveCallConfig`, and disposed agent releases slot.
+    const tModel = await h.acceptedTicket(feishu('6', '@bot 模型解析中取消'))
+    const vM0 = await h.api('GET', `tickets/${tModel.ticket.id}/workflow`)
+    modelGate.gate = Promise.withResolvers<void>()
+    await h.api('POST', `tickets/${tModel.ticket.id}/workflow`, {
+      assignment_id: String(vM0.body.assignment_id), step: 'scope', round: 1, revision: Number(vM0.body.revision), action: 'input', value: '仅后端',
+    })
+    await vi.waitFor(() => expect(h.runtime.executor.activeCount()).toBe(2)) // tRetry + tModel
+    // Stop tModel while resolveCallConfig is STILL hanging -> slot frees immediately without resolving modelGate!
+    h.runtime.engine.stopTicket(tModel.ticket.id, 'cancelled during model resolve')
+    await vi.waitFor(() => expect(h.runtime.executor.activeCount()).toBe(1))
+    expect((await h.api('GET', `tickets/${tModel.ticket.id}/workflow`)).body.phase).toBe('aborted')
+    modelGate.gate.resolve()
+    modelGate.gate = undefined
+
+    // Disposing a running wf-* agent releases its slot in activeCount()!
+    const retrySess = h.runtime.store.workflows.sessions(newAssignId)[0]!
+    const retryAgent = h.agents.get(retrySess)!
+    h.agents.delete(retrySess)
+    h.ctx.emit('agent/disposed', { agent: retryAgent } as never)
+    expect(h.runtime.executor.activeCount()).toBe(0)
   })
 
   it('tracks inputsRead timing, delivery failures, follows-bound ready preservation, max_rounds, and inactive_back', async () => {

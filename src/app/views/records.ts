@@ -119,7 +119,7 @@ export function ticketSummary(ticket: Ticket, store?: Pick<Store, 'workflows'>) 
   const stage = ticketStage(ticket)
   const note = ticketNote(ticket, stage)
   const state = liveTicket(ticket) ? 'open' as const : 'ended' as const
-  const sessionId = store?.workflows.plan(ticket.id)
+  const sessionId = store?.workflows.isBound(ticket.id)
     ? (store.workflows.latestSessionForTicket(ticket.id) ?? '')
     : (ticket.assignments.some(item => item.startedAt) ? workerSessionId(ticket.id) : '')
   return { id: ticket.id, title: ticket.title, state, ...stage, ...note ? { note } : {},
