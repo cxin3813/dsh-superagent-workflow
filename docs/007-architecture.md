@@ -15,7 +15,8 @@ flowchart TB
   engine -->|Policy| policy[Policy]
   engine -->|SourceScope| registry[SourceRegistry]
   engine -->|Assessor| assessor[MasterAssessor]
-  engine -->|Executor| executor[DshExecutor]
+  engine -->|Executor| dispatcher[DispatchingExecutor]
+  dispatcher -->|default| executor[DshExecutor]
   assessor -->|decide| engine
   engine -->|Outbox| outbox[Outbox]
   executor -->|assignmentStarted, inputsDelivered, report| engine
@@ -196,6 +197,8 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 ### DshExecutor
 
+`Runtime` passes `DshExecutor` to `Engine` through `DispatchingExecutor` (`src/executor/dispatching.ts`), which implements only the synchronous `Executor` port and delegates every command to `DshExecutor` by default unless a workflow branch is supplied. `Runtime.executor` remains the concrete `DshExecutor` instance for lifecycle and preparation hooks (`prepare`, `install`, `resume`, `activeCount`, `shutdown`, `dispose`).
+
 `DshExecutor` (`src/executor/dsh.ts`) provides one Session and directory per Ticket. `start` and `deliver` enqueue `launch` and `delivery` effects. `stop` cancels the turn through `Store.afterCommit`, so a rolled-back end does not stop the worker.
 
 `prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticket.id)` derives the Session id.
@@ -352,7 +355,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
+| `src/executor/dispatching.ts` | `DispatchingExecutor` and `WorkflowBranch`: synchronous `Executor` port routing between the default executor and an optional workflow branch |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
+| `src/workflow/schema.ts` | Format 2 workflow YAML 1.2 single-document parser (`parseWorkflowYaml`) and strict Zod v4 schema (`WorkflowSchema`, `StepSchema`, `BranchSchema`) |
+| `src/workflow/model.ts` | Pure workflow graph model, `allowedPath` lexical predicate, route classification, DAG invariants and `inspectGraph` |
+| `src/workflow/router.ts` | Pure deterministic batch-settled workflow step router (`begin`, `advance`), supporting branching, fan-out/join, bounded send-back and round limits |
+| `src/workflow/selector.ts` | Pure executor identity selection (`selectExecutor`) enforcing `review_of` independence before `model_hint` preference |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
@@ -413,6 +421,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
+| `tests/dispatching.spec.ts` | `DispatchingExecutor` synchronous delegation, error/object preservation, and default Runtime wiring |
+| `tests/workflow-schema.spec.ts` | Format 2 workflow YAML decoding limits, YAML 1.2 strictness, and Zod v4 structural validation |
+| `tests/workflow-model.spec.ts` | Workflow `allowed_paths` lexical checks, route classification, DAG reachability, and `review_of` ancestor invariants |
+| `tests/workflow-router.spec.ts` | Deterministic workflow routing, parallel fan-out/join, bounded send-back, round budgets, abort, and immutability |
+| `tests/workflow-selector.spec.ts` | Independent reviewer selection (`review_of`) and `model_hint` preference ordering |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
