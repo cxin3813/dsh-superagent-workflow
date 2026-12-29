@@ -4,6 +4,37 @@ import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
 
+export interface InitializeRoleModelOptions {
+  /** Pre-resolved selection to share with the caller without resolving twice. */
+  resolved?: ModelSelection
+  /** When true (workflow step sessions), do not overwrite an existing/manual selection and refuse requests if it diverges from the bound identity. */
+  enforceIdentity?: boolean
+}
+
+/** Read a session's latest durable model selection, preferring the newest `model/selection` event over `requestHeader()`. */
+export function sessionModelSelection(agent: Agent): ModelSelection | undefined {
+  const events = agent.session.snapshotEvents()
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'model/selection') return event.data as ModelSelection
+  }
+  return agent.session.requestHeader()?.config
+}
+
+/** Compare two model selections on provider, model, and optional reasoning effort. */
+export function sameModelSelection(a: Pick<ModelSelection, 'provider' | 'model' | 'reasoningEffort'>,
+  b: Pick<ModelSelection, 'provider' | 'model' | 'reasoningEffort'>): boolean {
+  return a.provider === b.provider && a.model === b.model
+    && (a.reasoningEffort ?? undefined) === (b.reasoningEffort ?? undefined)
+}
+
+function modelMismatchError(actual: Pick<ModelSelection, 'provider' | 'model' | 'reasoningEffort'>,
+  expected: Pick<ModelSelection, 'provider' | 'model' | 'reasoningEffort'>): Error {
+  const fmt = (m: Pick<ModelSelection, 'provider' | 'model' | 'reasoningEffort'>) =>
+    `${m.provider}/${m.model}${m.reasoningEffort ? ` (${m.reasoningEffort})` : ''}`
+  return new Error(`Workflow step model mismatch: session selected ${fmt(actual)}, expected bound identity ${fmt(expected)}; re-select ${fmt(expected)} before continuing`)
+}
+
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
   const value = await ctx.llm.resolveCallConfig({ provider: model.provider, model: model.model,
@@ -12,10 +43,26 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
 }
 
 /** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
-  if (!model) return
-  if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
-  const selected = await resolveRoleModel(ctx, model)
+export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null,
+  options: InitializeRoleModelOptions = {}): Promise<void> {
+  if (!model && !options.resolved) return
+  const existing = sessionModelSelection(agent)
+  if (existing) {
+    if (options.enforceIdentity) {
+      const expected = options.resolved ?? await resolveRoleModel(ctx, model!)
+      if (!sameModelSelection(existing, expected)) throw modelMismatchError(existing, expected)
+      agent.ctx.effect(() => {
+        const dispose = agent.ctx.on('agent/request', async (_payload, next) => {
+          const result = await next()
+          if (!sameModelSelection(result, expected)) throw modelMismatchError(result, expected)
+          return result
+        }, { prepend: true })
+        return () => dispose()
+      })
+    }
+    return
+  }
+  const selected = options.resolved ?? await resolveRoleModel(ctx, model!)
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)
   let initial = true
@@ -30,9 +77,14 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
       }, { prepend: true }),
       agent.ctx.on('agent/request', async (_payload, next) => {
         const result = await next()
-        if (!assembled) return result
-        const { reasoningEffort: _inherited, ...rest } = result
-        return { ...rest, ...assembled }
+        if (assembled) {
+          const { reasoningEffort: _inherited, ...rest } = result
+          return { ...rest, ...assembled }
+        }
+        if (options.enforceIdentity && !sameModelSelection(result, selected)) {
+          throw modelMismatchError(result, selected)
+        }
+        return result
       }, { prepend: true }),
       ctx.on('session/event', (session, event) => {
         if (session === agent.session && (event.type === 'request/header' || event.type === 'model/selection')) initial = false

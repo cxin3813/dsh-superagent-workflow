@@ -77,3 +77,27 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 - How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.
+
+## Optional: Serial Workflow Catalog (`workflows.json`)
+
+To run newly accepted tickets from a specific Source through a Format 2 serial workflow (`auto` / `review` / `input` steps), place a trusted `<stateDir>/workflows.json` file before starting dsh-superagent. Missing files or unmatched sources keep the default DSH worker; invalid files fail startup with the offending entry and field.
+
+```json
+[
+  {
+    "id": "inspect",
+    "source": "feishu",
+    "cap": "read-only",
+    "candidates": [
+      { "agent": "dsh", "route": { "provider": "example", "model": "reviewer" }, "hints": ["review"] }
+    ],
+    "yaml": "format: 2\nname: Inspect\ndescription: Human-confirmed inspection\nsteps:\n  - id: scope\n    name: Scope\n    mode: input\n    prompt: Confirm target scope\n    next: inspect\n  - id: inspect\n    name: Inspect\n    mode: review\n    output: document\n    prompt: List evidence and findings\n    options: { model_hint: review }\n    next: done"
+  }
+]
+```
+
+- **Inspecting and deciding via Management API (loopback + `x-orchestrator-request: 1`):**
+  - Read current workflow state, document output, and revision: `GET /orchestrator/api/tickets/<id>/workflow`
+  - Submit an `input` step: `POST /orchestrator/api/tickets/<id>/workflow` with `{"assignment_id":"...","step":"scope","round":1,"revision":1,"action":"input","value":"backend only"}`
+  - Approve or send back a `review` step: `POST /orchestrator/api/tickets/<id>/workflow` with `{"assignment_id":"...","step":"inspect","round":2,"revision":4,"action":"approve"}` or `{"assignment_id":"...","step":"inspect","round":2,"revision":4,"action":"send_back","outcome":"Rework","comment":"Add cancellation test"}`
+- **Retries and restarts:** Existing tickets keep their original bound snapshot even if `workflows.json` changes. Process restarts resume `queued` steps, settle already-`submitted` steps once without re-running them, preserve `input`/`review` pauses, and mark interrupted `executing` steps `failed`. Explicit retries (`POST /orchestrator/api/tickets/<id>/retry`) start a new workflow run on the existing workspace and prompt steps to inspect prior changes first.

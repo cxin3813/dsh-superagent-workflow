@@ -1,5 +1,5 @@
 /**
- * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates schema 10→11→12 databases in a single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
@@ -17,7 +17,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -88,6 +88,53 @@ export function migrateTo11(store: Store): void {
   }
   step('the reasons', () => { reasonsAsCodes(store) })
   step('the Triggers\' times', () => { triggerTimes(store) })
+}
+/** Create idempotent schema 12 workflow tables and indexes for bindings, runs, and per-round step attempts. */
+export function migrateTo12(store: Store): void {
+  step('the workflow tables', () => {
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS workflow_bindings (
+        ticket_id TEXT PRIMARY KEY NOT NULL,
+        workflow_id TEXT NOT NULL,
+        plan TEXT NOT NULL CHECK(json_valid(plan)),
+        UNIQUE(ticket_id, workflow_id)
+      );
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        assignment_id TEXT PRIMARY KEY NOT NULL,
+        ticket_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN
+          ('queued','executing','submitted','input','review','done','dropped',
+           'limited','blocked','failed','aborted','expired')),
+        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+        state TEXT NOT NULL CHECK(json_valid(state)),
+        current_step TEXT GENERATED ALWAYS AS (json_extract(state,'$.batch[0].step')) VIRTUAL,
+        current_round INTEGER GENERATED ALWAYS AS (json_extract(state,'$.batch[0].round')) VIRTUAL,
+        rounds INTEGER GENERATED ALWAYS AS (json_extract(state,'$.rounds')) VIRTUAL,
+        started_at INTEGER NOT NULL,
+        deadline INTEGER,
+        error TEXT,
+        FOREIGN KEY(ticket_id,workflow_id) REFERENCES workflow_bindings(ticket_id,workflow_id)
+      );
+      CREATE INDEX IF NOT EXISTS workflow_history ON workflow_runs(ticket_id,started_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS workflow_live ON workflow_runs(ticket_id)
+        WHERE phase IN ('queued','executing','submitted','input','review');
+      CREATE TABLE IF NOT EXISTS workflow_steps (
+        assignment_id TEXT NOT NULL REFERENCES workflow_runs(assignment_id),
+        round INTEGER NOT NULL CHECK(round > 0),
+        step_id TEXT NOT NULL,
+        binding TEXT CHECK(binding IS NULL OR json_valid(binding)),
+        session_id TEXT GENERATED ALWAYS AS (json_extract(binding,'$.sessionId')) VIRTUAL,
+        output TEXT CHECK(output IS NULL OR json_valid(output)),
+        decision TEXT CHECK(decision IS NULL OR json_valid(decision)),
+        review TEXT NOT NULL CHECK(review IN ('none','pending','approved','sent_back')),
+        routed INTEGER NOT NULL DEFAULT 0 CHECK(routed IN (0,1)),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(assignment_id,round),
+        UNIQUE(session_id)
+      );
+    `)
+  })
 }
 /**
  * Normalize trigger and thread timestamps to fixed-width millisecond ISO strings so lexicographical text order matches

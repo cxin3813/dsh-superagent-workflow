@@ -14,6 +14,8 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
+import { WorkflowConflictError, WorkflowError } from '../executor/workflow/contracts.ts'
+import type { WorkflowExecutor } from '../executor/workflow/executor.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
@@ -38,6 +40,7 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
+  readonly workflow?: Pick<WorkflowExecutor, 'view' | 'submitDecision'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -86,6 +89,8 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
+  if (error instanceof WorkflowError) return [error.status, { error: error.message }]
+  if (error instanceof WorkflowConflictError) return [409, { error: error.message }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
@@ -190,6 +195,14 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    'GET tickets/:id/workflow': ({ params }) => {
+      if (!runtime.workflow) throw new RouteError(404, 'Workflow ticket not found')
+      return runtime.workflow.view(params.id)
+    },
+    'POST tickets/:id/workflow': async ({ params, body }) => {
+      if (!runtime.workflow) throw new RouteError(404, 'Workflow ticket not found')
+      return runtime.workflow.submitDecision(params.id, await body())
+    },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),

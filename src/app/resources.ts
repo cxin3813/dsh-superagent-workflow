@@ -58,6 +58,7 @@ export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(r
 
 export interface ResourceHost {
   readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus'>
+    & Partial<Pick<Store, 'workflows'>>
   readonly pages: TextCache
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
   readonly commands: Commands
@@ -111,14 +112,26 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
+function activeTicketSessionId(store: ResourceHost['store'], ticketId: string): string | undefined {
+  if (store.workflows?.plan(ticketId)) {
+    const ticket = store.tickets.get(ticketId)
+    const active = ticket && (runningAssignment(ticket) ?? ticket.assignments.at(-1))
+    return (active ? store.workflows.latestSessionForAssignment(active.id) : undefined)
+      ?? store.workflows.latestSessionForTicket(ticketId)
+  }
+  return workerSessionId(ticketId)
+}
 async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+  const sessionId = activeTicketSessionId(host.store, ticketId)
+  if (!sessionId) return []
+  return (await host.context.sessionController.inspect(sessionId as SessionId)).events
 }
 
 const ROUTES: readonly Route[] = [
   ['tickets', read => {
     const host = main(read), tickets = host.store.tickets.list()
-    const card = (ticket: Ticket) => ({ ...ticketCard(ticket), ...host.sessions.modelRetry(runningAssignment(ticket) && workerSessionId(ticket.id)) })
+    const card = (ticket: Ticket) => ({ ...ticketCard(ticket),
+      ...host.sessions.modelRetry(runningAssignment(ticket) ? activeTicketSessionId(host.store, ticket.id) : undefined) })
     return list(read, (offset, count) => tickets.slice(offset, offset + count).map(card))
   }],
   ['triggers', read => {
@@ -240,7 +253,7 @@ const ROUTES: readonly Route[] = [
     const ticket = host.store.tickets.get(id)
     if (!ticket) throw new UserError('unknownTicket')
     if (section === undefined) {
-      const running = runningAssignment(ticket) && workerSessionId(ticket.id)
+      const running = runningAssignment(ticket) ? activeTicketSessionId(host.store, ticket.id) : undefined
       const retry = 'sessions' in host ? (host as MainResourceHost).sessions.modelRetry(running) : {}
       // Merge subscribed threads (including context-only subscriptions) and source-bound threads without duplicates.
       const bound = new Set((ticket.follows ?? []).map(follow => follow.thread))
@@ -297,11 +310,11 @@ const ROUTES: readonly Route[] = [
  * Legacy prefixes (`event/`, `task/`, `observation/`) remain accepted so references in older Session history stay readable.
  */
 export async function readResource(host: ResourceHost, resource: string, offset: number, limit: number | undefined, ticketId?: string,
-  signal?: AbortSignal) {
+  signal?: AbortSignal, explicitSessionId?: string) {
   const name = resource.replace(/^event\//, 'trigger/').replace(/^task\//, 'ticket/').replace(/^observation\//, 'decision/')
   const route = ROUTES.find(([route]) => route.endsWith('/') ? name.startsWith(route) : name === route)
   if (!route) throw new Error('Unknown context resource')
-  const sessionId = ticketId ? workerSessionId(ticketId) : host.masterId
+  const sessionId = explicitSessionId ?? (ticketId ? (activeTicketSessionId(host.store, ticketId) ?? workerSessionId(ticketId)) : host.masterId)
   const rest = route[0].endsWith('/') ? name.slice(route[0].length) : ''
   return route[1]({ host, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
     ...signal ? { signal } : {} })

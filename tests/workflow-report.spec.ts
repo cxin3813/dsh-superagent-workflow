@@ -1,0 +1,411 @@
+/** Workflow wire-state serialization, `report_step` validation, per-step model selection/isolation, and tool permission guards. */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { Context } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { initializeRoleModel } from '../src/app/role-models.ts'
+import { Store } from '../src/app/store.ts'
+import {
+  ReportArgs,
+  WorkflowCorruptError,
+  compile,
+  decode,
+  deserializePlan,
+  encode,
+  loadWorkflowCatalog,
+  serializePlan,
+} from '../src/executor/workflow/contracts.ts'
+import { advance, begin } from '../src/workflow/router.ts'
+import { parseWorkflowYaml } from '../src/workflow/schema.ts'
+import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+
+const dirs: string[] = []
+const hosts: Host[] = []
+const contexts: Context[] = []
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  dirs.push(dir)
+  return dir
+}
+afterEach(async () => {
+  while (hosts.length) await hosts.pop()!.stop()
+  while (contexts.length) await contexts.pop()!.fiber.dispose()
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+  vi.restoreAllMocks()
+})
+
+const BRANCH_YAML = `format: 2
+name: 中文分支流
+description: 含中文标签与回退的串行工作流
+limits:
+  send_back: 2
+  parallel: 3
+steps:
+  - id: build
+    name: 实现
+    mode: auto
+    output: note
+    prompt: 完成改动并汇报
+    options:
+      model_hint: coder
+      permission: accept-edits
+    next: review
+  - id: review
+    name: 审阅
+    mode: review
+    output: document
+    prompt: 核对改动并输出 Markdown 结论
+    options:
+      review_of: [build]
+      model_hint: reviewer
+      permission: read-only
+    branches:
+      - label: 通过
+        end: done
+      - label: 返工
+        to: build
+        limit: 2
+`
+
+describe('workflow state serialization & catalog validation', () => {
+  it('round-trips Chinese labels, nested backs, completed with/without labels, and produces identical next advance', () => {
+    const graph = parseWorkflowYaml(BRANCH_YAML)
+    let state = begin(graph).state
+    // Round 1: build (no label)
+    let tr = advance(graph, state, { kind: 'reported', report: { step: 'build', round: 1 } })
+    expect(tr.ok).toBe(true)
+    state = tr.state
+    // Round 2: review -> 返工
+    tr = advance(graph, state, { kind: 'reported', report: { step: 'review', round: 2, label: '返工' } })
+    expect(tr.ok).toBe(true)
+    state = tr.state
+    // Round 3: build (no label) -> review#4
+    tr = advance(graph, state, { kind: 'reported', report: { step: 'build', round: 3 } })
+    expect(tr.ok).toBe(true)
+    state = tr.state
+
+    const wire = JSON.parse(JSON.stringify(encode(state))) as unknown
+    const restored = decode(wire, graph)
+    expect(restored.rounds).toBe(4)
+    expect(restored.batch).toEqual([{ step: 'review', round: 4 }])
+    expect([...restored.completed.entries()]).toEqual([['build', { step: 'build', round: 3 }]])
+    expect(restored.backs.get('review')?.get('返工')).toBe(1)
+
+    // Next advance on restored state matches original state identically.
+    const nextOriginal = advance(graph, state, { kind: 'reported', report: { step: 'review', round: 4, label: '通过' } })
+    const nextRestored = advance(graph, restored, { kind: 'reported', report: { step: 'review', round: 4, label: '通过' } })
+    expect(encode(nextRestored.state)).toEqual(encode(nextOriginal.state))
+  })
+
+  it('rejects corrupt wire states: duplicate keys, unknown nodes, out-of-bounds rounds, invalid labels, and batch mismatches', () => {
+    const graph = parseWorkflowYaml(BRANCH_YAML)
+    const valid = {
+      status: { kind: 'running' },
+      rounds: 2,
+      batch: [{ step: 'review', round: 2 }],
+      received: [],
+      completed: [{ step: 'build', round: 1 }],
+      backs: [],
+    }
+    expect(decode(valid, graph).rounds).toBe(2)
+
+    // Duplicate completed key
+    expect(() => decode({ ...valid, rounds: 3, batch: [{ step: 'review', round: 3 }], completed: [{ step: 'build', round: 1 }, { step: 'build', round: 2 }] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Duplicate backs outer key
+    expect(() => decode({ ...valid, backs: [['review', [['返工', 1]]], ['review', [['返工', 1]]]] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Duplicate backs inner label
+    expect(() => decode({ ...valid, backs: [['review', [['返工', 1], ['返工', 1]]]] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Unknown node
+    expect(() => decode({ ...valid, batch: [{ step: 'ghost', round: 2 }] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Out-of-bounds round
+    expect(() => decode({ ...valid, batch: [{ step: 'review', round: 9 }] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Running without unique batch
+    expect(() => decode({ ...valid, batch: [] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Terminal with active batch
+    expect(() => decode({ ...valid, status: { kind: 'done' }, batch: [{ step: 'review', round: 2 }] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Invalid label on completed step
+    expect(() => decode({ ...valid, completed: [{ step: 'build', round: 1, label: 'Done' }] }, graph))
+      .toThrow(WorkflowCorruptError)
+    // Non-empty received
+    expect(() => decode({ ...valid, received: [{ step: 'review', round: 2 }] }, graph))
+      .toThrow(WorkflowCorruptError)
+  })
+
+  it('serializes Plan via Definition (not Graph) and rejects unsupported Phase 2 capabilities on catalog load', () => {
+    const plan = compile({
+      id: 'wf-branch',
+      source: 'feishu',
+      cap: 'accept-edits',
+      candidates: [
+        { agent: 'dsh', route: { provider: 'p', model: 'm1' }, hints: ['coder'] },
+        { agent: 'dsh', route: { provider: 'p', model: 'm2' }, hints: ['reviewer'] },
+      ],
+      yaml: BRANCH_YAML,
+    })
+    const raw = JSON.parse(serializePlan(plan)) as Record<string, unknown>
+    expect(raw.definition).toMatchObject({ format: 2, name: '中文分支流' })
+    const rehydrated = deserializePlan(raw)
+    expect(rehydrated.definition.entry).toBe('build')
+
+    // Reject parallel targets (even on an unselected branch), collab mode, allow_attachments, editable allowed_paths, duplicate id/source.
+    const badCases: [string, unknown][] = [
+      ['parallel targets', [{
+        id: 'par', source: 'feishu', cap: 'read-only',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: 'format: 2\nname: P\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    branches:\n      - label: ok\n        end: done\n      - label: fan\n        to: [b, c]\n  - id: b\n    name: B\n    prompt: P\n    next: done\n  - id: c\n    name: C\n    prompt: P\n    next: done\n',
+      }]],
+      ['collab mode', [{
+        id: 'col', source: 'feishu', cap: 'read-only',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: 'format: 2\nname: C\ndescription: D\nsteps:\n  - id: a\n    name: A\n    mode: collab\n    prompt: P\n    next: done\n',
+      }]],
+      ['allow_attachments', [{
+        id: 'att', source: 'feishu', cap: 'read-only',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: 'format: 2\nname: A\ndescription: D\nsteps:\n  - id: a\n    name: A\n    mode: input\n    input: { allow_attachments: true }\n    prompt: P\n    next: done\n',
+      }]],
+      ['editable allowed_paths', [{
+        id: 'ap', source: 'feishu', cap: 'accept-edits',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: 'format: 2\nname: AP\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    options: { permission: accept-edits, allowed_paths: ["src/**"] }\n    next: done\n',
+      }]],
+      ['duplicate source', [
+        { id: 'w1', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W1\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
+        { id: 'w2', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W2\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
+      ]],
+    ]
+    for (const [label, payload] of badCases) {
+      const dir = tempDir('wf-bad-catalog-')
+      writeFileSync(join(dir, 'workflows.json'), JSON.stringify(payload))
+      expect(() => loadWorkflowCatalog(dir), label).toThrow()
+    }
+    // Missing workflows.json returns an empty catalog.
+    expect(loadWorkflowCatalog(tempDir('wf-missing-')).size).toBe(0)
+  })
+
+  it('rejects completed references pointing to unrouted or mismatched workflow_steps rows', () => {
+    const dir = tempDir('wf-store-check-')
+    const store = new Store(join(dir, 'db.sqlite'))
+    const plan = compile({
+      id: 'wf', source: 'feishu', cap: 'read-only',
+      candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+      yaml: 'format: 2\nname: W\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: b\n  - id: b\n    name: B\n    prompt: P\n    next: done\n',
+    })
+    store.workflows.bind('t1', plan)
+    const state = advance(plan.definition, begin(plan.definition).state, { kind: 'reported', report: { step: 'a', round: 1 } }).state
+    store.workflows.insert({
+      ticketId: 't1', assignmentId: 'a1', plan, revision: 0, phase: 'queued', state, startedAt: 1000, deadline: null, error: null,
+    })
+    // Missing workflow_steps row for completed step a#1 -> WorkflowCorruptError.
+    expect(() => store.workflows.get('a1')).toThrow(WorkflowCorruptError)
+    // Unrouted row (routed=false) -> still WorkflowCorruptError.
+    store.workflows.put({ assignmentId: 'a1', step: 'a', round: 1, binding: null, output: { note: 'ok' }, decision: null, review: 'none', routed: false, updatedAt: 1000 })
+    expect(() => store.workflows.get('a1')).toThrow(WorkflowCorruptError)
+    // Routed row -> valid.
+    store.workflows.put({ assignmentId: 'a1', step: 'a', round: 1, binding: null, output: { note: 'ok' }, decision: null, review: 'none', routed: true, updatedAt: 1000 })
+    expect(store.workflows.get('a1')?.phase).toBe('queued')
+    store.close()
+  })
+})
+
+describe('report_step validation, model selection, and permission guards', () => {
+  it('converts ReportArgs to valid JSON Schema', () => {
+    const schema = z.toJSONSchema(ReportArgs) as Record<string, unknown>
+    expect(schema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        outcome: { type: 'string' },
+        note: { type: 'string' },
+        document: { type: 'string' },
+      },
+    })
+  })
+
+  it('validates report_step arguments, refuses invalid payloads without consuming submission, and seals tools after acceptance', async () => {
+    const h = await startRuntime({
+      workflows: [{
+        id: 'branch-wf',
+        source: 'feishu',
+        cap: 'accept-edits',
+        candidates: [
+          { agent: 'dsh', route: { provider: 'p1', model: 'coder-model' }, hints: ['coder'] },
+          { agent: 'dsh', route: { provider: 'p2', model: 'reviewer-model' }, hints: ['reviewer'] },
+        ],
+        yaml: BRANCH_YAML,
+      }],
+      parentTools: ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'skill', 'subagent'],
+    })
+    hosts.push(h)
+
+    const { ticket } = await h.acceptedTicket(feishu('1', '@bot 请实现并审阅'))
+    const view1 = await h.api('GET', `tickets/${ticket.id}/workflow`)
+    expect(view1.status).toBe(200)
+    const step1Session = (view1.body.current as { session_id: string }).session_id
+    expect(step1Session).toMatch(/^wf-/)
+    expect(h.permissionPresets.set).not.toHaveBeenCalledWith(h.agents.get(step1Session)?.session, 'danger-full-access')
+
+    // Check narrow business tools: only orchestrator_read and report_step (never orchestrator_report/ack/handback).
+    expect([...h.tools.get(step1Session)!.keys()].sort()).toEqual(['orchestrator_read', 'report_step'])
+    // Check restrict & guard on editable step 1: write/edit allowed, bash/skill/subagent denied.
+    expect(h.restrictions.get(step1Session)?.at(-1)?.allow).toEqual(['read', 'read_image', 'glob', 'grep', 'write', 'edit'])
+    expect(h.checkGuard(step1Session, 'write')).toBeUndefined()
+    expect(h.checkGuard(step1Session, 'edit')).toBeUndefined()
+    expect(h.checkGuard(step1Session, 'bash')).toMatch(/not allowed/)
+    expect(h.checkGuard(step1Session, 'skill')).toMatch(/not allowed/)
+    expect(h.checkGuard(step1Session, 'subagent')).toMatch(/not allowed/)
+
+    const revBefore = Number(view1.body.revision)
+    // 1. Extra/forged identity fields rejected by strict Zod schema.
+    await expect(h.runTool(step1Session, 'report_step', { note: 'ok', ticketId: 'other', round: 99 })).rejects.toThrow()
+    // 2. Blank note rejected by schema.
+    await expect(h.runTool(step1Session, 'report_step', { note: '   ' })).rejects.toThrow()
+    // 3. `next` step passing `outcome` refused with actionable reason, revision unchanged.
+    expect(await h.runTool(step1Session, 'report_step', { outcome: 'Done', note: 'finished' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('omit "outcome"') })
+    // 4. `output: note` passing `document` refused.
+    expect(await h.runTool(step1Session, 'report_step', { document: '# body' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('forbids "document"') })
+    // 5. Missing `note` refused.
+    expect(await h.runTool(step1Session, 'report_step', {}))
+      .toEqual({ accepted: false, reason: expect.stringContaining('requires a non-empty "note"') })
+    // 6. Aborted signal refused without mutating state.
+    const aborted = new AbortController()
+    aborted.abort()
+    expect(await h.runTool(step1Session, 'report_step', { note: 'done' }, aborted.signal))
+      .toEqual({ accepted: false, reason: expect.stringContaining('aborted') })
+    expect((await h.api('GET', `tickets/${ticket.id}/workflow`)).body.revision).toBe(revBefore)
+
+    // 7. Valid report succeeds!
+    expect(await h.runTool(step1Session, 'report_step', { note: '实现完成，已验证。' })).toEqual({ accepted: true })
+    // Immediately after submission, write/edit/read tools are sealed by the guard, and duplicate report_step is refused!
+    expect(h.checkGuard(step1Session, 'write')).toMatch(/no longer executing|already been submitted/)
+    expect(h.checkGuard(step1Session, 'read')).toMatch(/no longer executing|already been submitted/)
+    expect(await h.runTool(step1Session, 'report_step', { note: 'second try' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('phase "submitted"') })
+
+    // Late error on submitted session must NOT overwrite result.
+    h.ctx.emit('agent/error', { agent: h.agents.get(step1Session), error: new Error('late network glitch') } as never)
+    h.idleAgent(step1Session)
+    await vi.waitFor(async () => {
+      const v = await h.api('GET', `tickets/${ticket.id}/workflow`)
+      expect((v.body.current as { step: string } | null)?.step).toBe('review')
+      expect(v.body.phase).toBe('executing')
+    })
+
+    // Step 2 (review): independent model selected, read-only permissions enforced!
+    const view2 = await h.api('GET', `tickets/${ticket.id}/workflow`)
+    const step2Session = (view2.body.current as { session_id: string }).session_id
+    expect(step2Session).not.toBe(step1Session)
+    expect(h.sessionEvents.get(step1Session)?.find(e => e.type === 'model/selection')?.data)
+      .toEqual({ provider: 'p1', model: 'coder-model' })
+    expect(h.sessionEvents.get(step2Session)?.find(e => e.type === 'model/selection')?.data)
+      .toEqual({ provider: 'p2', model: 'reviewer-model' })
+    expect(h.restrictions.get(step2Session)?.at(-1)?.allow).toEqual(['read', 'read_image', 'glob', 'grep'])
+    expect(h.checkGuard(step2Session, 'read')).toBeUndefined()
+    expect(h.checkGuard(step2Session, 'write')).toMatch(/not allowed/)
+    expect(h.checkGuard(step2Session, 'edit')).toMatch(/not allowed/)
+
+    // Stale report from step 1 session cannot touch step 2.
+    expect(await h.runTool(step1Session, 'report_step', { note: 'late from step 1' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('Stale step report') })
+
+    // Step 2 branching & document validation: missing outcome, wrong label, missing document.
+    expect(await h.runTool(step2Session, 'report_step', { document: '# Review' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('requires "outcome"') })
+    expect(await h.runTool(step2Session, 'report_step', { outcome: 'pass', document: '# Review' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('"通过", "返工"') })
+    expect(await h.runTool(step2Session, 'report_step', { outcome: '通过', note: 'summary only' }))
+      .toEqual({ accepted: false, reason: expect.stringContaining('Markdown "document"') })
+    // Valid document + optional note accepted!
+    expect(await h.runTool(step2Session, 'report_step', { outcome: '通过', document: '# 审阅通过\n逻辑清晰。', note: '摘要' }))
+      .toEqual({ accepted: true })
+  })
+
+  it('catches canonical model aliases under review_of and blocks instead of falling back to global default', async () => {
+    const h = await startRuntime({
+      workflows: [{
+        id: 'alias-wf',
+        source: 'feishu',
+        cap: 'read-only',
+        candidates: [
+          { agent: 'dsh', route: { provider: 'alias-a', model: 'fast' }, hints: ['coder'] },
+          { agent: 'dsh', route: { provider: 'alias-b', model: 'smart' }, hints: ['reviewer'] },
+        ],
+        yaml: BRANCH_YAML,
+      }],
+      // Both configured aliases resolve to the SAME canonical provider/model!
+      resolveModel: async () => ({ provider: 'canonical', model: 'same-model' }),
+    })
+    hosts.push(h)
+
+    const { ticket } = await h.acceptedTicket(feishu('1', '@bot 测试别名隔离'))
+    const v1 = await h.api('GET', `tickets/${ticket.id}/workflow`)
+    const s1 = (v1.body.current as { session_id: string }).session_id
+    expect(await h.runTool(s1, 'report_step', { note: 'build done' })).toEqual({ accepted: true })
+    h.idleAgent(s1)
+
+    await vi.waitFor(async () => {
+      const v2 = await h.api('GET', `tickets/${ticket.id}/workflow`)
+      expect(v2.body.phase).toBe('blocked')
+      expect(String(v2.body.error)).toContain('no independent model candidate')
+    })
+    expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)?.report?.state).toBe('blocked')
+  })
+
+  it('preserves existing session selection on reload and blocks manual model switch away from bound identity', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SystemPrompt)
+    ctx.reflect.provide('llm', { resolveCallConfig: vi.fn(async value => value) })
+    ctx.reflect.provide('sessionPersistence', { flush: vi.fn(async () => {}) })
+
+    const session = Session.create(SessionId('wf-test-enforce'))
+    const agent = { ctx, session } as Agent
+    const host: ModelSelectionRef = {
+      get current() { return session.requestHeader()?.config ?? { provider: 'host', model: 'default' } },
+      assembled: undefined,
+    }
+    installModelSelection(ctx, host)
+    const request = () => agentEvents(ctx, agent).waterfall(
+      'agent/request',
+      { turn: 1, step: 1, signal: new AbortController().signal },
+      async () => ({ provider: 'seed', model: 'seed' }),
+    )
+
+    const bound: ModelSelection = { provider: 'p1', model: 'm1', reasoningEffort: ReasoningEffortId('high') }
+    await initializeRoleModel(ctx, agent, bound, { resolved: bound, enforceIdentity: true })
+    await ctx.systemPrompt.assemble()
+    expect(await request()).toEqual(bound)
+
+    // Reload with matching selection succeeds without appending a duplicate selection event.
+    const countBefore = session.snapshotEvents().filter(e => e.type === 'model/selection').length
+    await initializeRoleModel(ctx, agent, bound, { resolved: bound, enforceIdentity: true })
+    expect(session.snapshotEvents().filter(e => e.type === 'model/selection').length).toBe(countBefore)
+
+    // Manual switch away from bound identity: never overwritten, and blocks both reload and next request!
+    const manual: ModelSelection = { provider: 'other', model: 'm2' }
+    Object.defineProperty(host, 'current', { value: manual, configurable: true })
+    const ev = session.append('model/selection', manual)
+    ctx.emit('session/event', session, ev)
+    await expect(initializeRoleModel(ctx, agent, bound, { resolved: bound, enforceIdentity: true }))
+      .rejects.toThrow(/Workflow step model mismatch.*re-select/)
+    await ctx.systemPrompt.assemble()
+    await expect(request()).rejects.toThrow(/Workflow step model mismatch/)
+    // The manual selection was NOT overwritten.
+    expect(session.snapshotEvents().filter(e => e.type === 'model/selection').at(-1)?.data).toEqual(manual)
+  })
+})

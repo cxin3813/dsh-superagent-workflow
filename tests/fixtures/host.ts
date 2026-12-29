@@ -3,7 +3,7 @@
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
@@ -31,6 +31,7 @@ export function feishu(id: string, text: string, overrides: Record<string, unkno
 type RegisteredTool = { name: string; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 type FakeAgent = {
   id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
+  session: { id: string; snapshotEvents: () => { type: string; data: unknown }[]; requestHeader: () => unknown; append: Mock }
   cancel: Mock; inject: Mock<(message: UserMessage) => void>; steer: Mock<(message: UserMessage) => void>; followup: Mock<(message: UserMessage) => void>
 }
 /** A text message, as DSH's job tools and subagents send their notices. */
@@ -131,9 +132,24 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
 
-/** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-export async function startRuntime(seed?: (store: Store) => void) {
-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+export interface StartRuntimeOptions {
+  readonly seed?: (store: Store) => void
+  /** Reuse an existing state directory (for restart/recovery tests). */
+  readonly directory?: string
+  /** Keep the directory on `stop()` so another `startRuntime({ directory })` can reopen it. */
+  readonly keepDirectory?: boolean
+  /** Optional raw catalog written to `<stateDir>/workflows.json` before `new Runtime(...)`. */
+  readonly workflows?: unknown
+  /** Custom `llm.resolveCallConfig` implementation (e.g. to simulate provider/model aliases). */
+  readonly resolveModel?: (value: unknown) => Promise<unknown>
+  /** Built-in global/parent tool names visible via `agent.ctx.tools.get(name, parent)` for `restrict` checks. */
+  readonly parentTools?: readonly string[]
+}
+
+/** @param seedOrOptions - writes to the database before the Runtime opens it, or passes full host fixture options. */
+export async function startRuntime(seedOrOptions?: ((store: Store) => void) | StartRuntimeOptions) {
+  const options: StartRuntimeOptions = typeof seedOrOptions === 'function' ? { seed: seedOrOptions } : (seedOrOptions ?? {})
+  const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
@@ -164,6 +180,11 @@ export async function startRuntime(seed?: (store: Store) => void) {
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
+  const guards = new Map<string, ((exec: { name: string; arguments: unknown }) => string | undefined)[]>()
+  const restrictions = new Map<string, { allow?: string[]; deny?: string[] }[]>()
+  const sections = new Map<string, (context: { signal?: AbortSignal }) => string>()
+  const sessionEvents = new Map<string, { type: string; data: unknown }[]>()
+  const parentToolSet = new Set(options.parentTools ?? [])
   const deliveries = vi.fn<(request: Delivery) => void>()
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
@@ -172,11 +193,31 @@ export async function startRuntime(seed?: (store: Store) => void) {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
+      const sessionGuards: ((exec: { name: string; arguments: unknown }) => string | undefined)[] = []
+      const sessionRestricts: { allow?: string[]; deny?: string[] }[] = []
+      const events: { type: string; data: unknown }[] = []
       tools.set(sessionId, sessionTools)
+      guards.set(sessionId, sessionGuards)
+      restrictions.set(sessionId, sessionRestricts)
+      sessionEvents.set(sessionId, events)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
-      agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+      agentCtx.reflect.provide('tools', {
+        register,
+        get: (name: string) => parentToolSet.has(name) ? { name } : undefined,
+        restrict: vi.fn((filter: { allow?: string[]; deny?: string[] }) => {
+          sessionRestricts.push(filter)
+          return () => { const idx = sessionRestricts.indexOf(filter); if (idx >= 0) sessionRestricts.splice(idx, 1) }
+        }),
+        guard: vi.fn((fn: (exec: { name: string; arguments: unknown }) => string | undefined) => {
+          sessionGuards.push(fn)
+          return () => { const idx = sessionGuards.indexOf(fn); if (idx >= 0) sessionGuards.splice(idx, 1) }
+        }),
+      })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (spec: { text: (context: { signal?: AbortSignal }) => string }) => {
+        sections.set(sessionId, spec.text)
+        return () => { if (sections.get(sessionId) === spec.text) sections.delete(sessionId) }
+      } })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -194,7 +235,10 @@ export async function startRuntime(seed?: (store: Store) => void) {
         for (const message of [...inbox.nextStep.filter(item => !taken.has(item.id)), ...queued]) {
           taken.add(message.id)
           ctx.emit('agent/inbox/claimed', { agent, message, turn } as never)
-          if (!cut) ctx.emit('session/event', session as never, { type: 'user/message', data: message } as never)
+          if (!cut) {
+            events.push({ type: 'user/message', data: message })
+            ctx.emit('session/event', session as never, { type: 'user/message', data: message } as never)
+          }
         }
       }
       steps.set(sessionId, () => { take(false) })
@@ -210,7 +254,12 @@ export async function startRuntime(seed?: (store: Store) => void) {
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = {
+        id: sessionId,
+        snapshotEvents: () => [...events],
+        requestHeader: () => undefined,
+        append: vi.fn((type: string, data: unknown) => { events.push({ type, data }); return { type, data } }),
+      }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -238,34 +287,63 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
-  const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
-    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
+  const permissionPresets = { set: vi.fn<(...args: unknown[]) => void>() }
+  const resolveCallConfig = vi.fn<(value: unknown) => Promise<unknown>>(options.resolveModel ?? (async (value: unknown) => value))
+  const services = { agents, llm: { resolveCallConfig }, sessionController: controller,
+    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
-  const seeded = new Store(join(directory, 'orchestrator.sqlite'))
-  const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
-  seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
-  seed?.(seeded)
-  seeded.close()
+  if (options.workflows !== undefined) {
+    writeFileSync(join(directory, 'workflows.json'), typeof options.workflows === 'string' ? options.workflows : JSON.stringify(options.workflows))
+  }
+  const dbPath = join(directory, 'orchestrator.sqlite')
+  const freshDb = !existsSync(dbPath)
+  if (freshDb || options.seed) {
+    const seeded = new Store(dbPath)
+    if (freshDb) {
+      const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
+      seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
+    }
+    options.seed?.(seeded)
+    seeded.close()
+  }
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
-  const settings = runtime.store.settings()
-  runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'auto' },
-    policy: { ...settings.policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } },
-    sources: { ...sources, feishu: { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+  if (freshDb) {
+    const settings = runtime.store.settings()
+    const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
+    runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'auto' },
+      policy: { ...settings.policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } },
+      sources: { ...sources, feishu: { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+  }
   deliveries.mockClear()
 
   /** Parsed JSON payloads delivered to `sessionId`. */
   const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
     .map(call => JSON.parse(call.text) as Record<string, unknown>)
   const candidates = () => relays(runtime.masterId).filter(item => item.kind === 'candidate').map(item => item.trigger_id)
-  const runTool = async (sessionId: string, name: string, args: unknown) => {
+  const runTool = async (sessionId: string, name: string, args: unknown, signal?: AbortSignal) => {
     const tool = tools.get(sessionId)?.get(name)
     if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
-    return await tool.execute(args, { signal: new AbortController().signal }) as Record<string, unknown>
+    return await tool.execute(args, { signal: signal ?? new AbortController().signal }) as Record<string, unknown>
+  }
+  /** Evaluate every registered tool guard for `sessionId` against `{ name, arguments }`. */
+  const checkGuard = (sessionId: string, name: string, args: unknown = {}): string | undefined => {
+    for (const fn of guards.get(sessionId) ?? []) {
+      const denied = fn({ name, arguments: args })
+      if (denied !== undefined) return denied
+    }
+    return undefined
+  }
+  /** Transition a fake agent to `idle` and emit `agent/status`. */
+  const idleAgent = (sessionId: string) => {
+    const agent = agents.get(sessionId)
+    if (!agent) return
+    agent.status = 'idle'
+    ctx.emit('agent/status', { agent, status: 'idle' } as never)
   }
   /** Route one decision with the main Session's orchestrator_route, answering its result; a refused one throws its reason. */
   async function route(item: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -281,19 +359,25 @@ export async function startRuntime(seed?: (store: Store) => void) {
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     return { trigger, ticket, sessionId: `worker-${ticket.id}` }
   }
-  async function api(method: string, path: string, json?: unknown) {
+  async function api(method: string, path: string, json?: unknown, headers?: Record<string, string | undefined>) {
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
-    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([, v]) => v !== undefined))
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
+  async function stop() {
+    await runtime.stop()
+    vi.restoreAllMocks()
+    if (!options.keepDirectory) rmSync(directory, { recursive: true, force: true })
+  }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  return { runtime, ctx, directory, agents, tools, guards, restrictions, sections, sessionEvents, permissionPresets, resolveCallConfig,
+    deliveries, relays, candidates, runTool, checkGuard, idleAgent, route, acceptedTicket, api, controller, persistence, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

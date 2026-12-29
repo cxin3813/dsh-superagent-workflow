@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
+import { WorkflowConflictError, WorkflowError } from '../src/executor/workflow/contracts.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
@@ -95,4 +96,36 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('maps GET/POST tickets/:id/workflow responses and WorkflowError/WorkflowConflictError statuses', async () => {
+  const call = serve({
+    workflow: {
+      view: (id: string) => {
+        if (id === 'missing') throw new WorkflowError(404, 'Workflow ticket not found')
+        return {
+          lastOutput: null,
+          assignment_id: 'a1',
+          workflow_id: 'wf1',
+          phase: 'review',
+          revision: 3,
+          current: { step: 'review', round: 2, prompt: 'Review it', choices: [], required: true, outcomes: ['ok', 'rework'], back: ['rework'], output: { note: 'ready', outcome: 'ok' }, session_id: 'wf-1' },
+          error: null,
+        }
+      },
+      submitDecision: (id: string, body: unknown) => {
+        if (id === 'missing') throw new WorkflowError(404, 'Workflow ticket not found')
+        const action = (body as { action?: string })?.action
+        if (action === 'bad') throw new WorkflowError(400, 'Invalid back branch')
+        if (action === 'stale') throw new WorkflowConflictError('Revision conflict')
+        return { accepted: true as const }
+      },
+    },
+  })
+  expect(await call('GET', 'tickets/t1/workflow')).toMatchObject({ status: 200, body: { workflow_id: 'wf1', phase: 'review', revision: 3 } })
+  expect(await call('GET', 'tickets/missing/workflow')).toEqual({ status: 404, body: { error: 'Workflow ticket not found' } })
+  expect(await call('POST', 'tickets/t1/workflow', { action: 'approve' })).toEqual({ status: 200, body: { accepted: true } })
+  expect(await call('POST', 'tickets/t1/workflow', { action: 'bad' })).toEqual({ status: 400, body: { error: 'Invalid back branch' } })
+  expect(await call('POST', 'tickets/t1/workflow', { action: 'stale' })).toEqual({ status: 409, body: { error: 'Revision conflict' } })
+  expect(await call('POST', 'tickets/t1/workflow', { action: 'approve' }, { 'x-orchestrator-request': undefined })).toMatchObject({ status: 403 })
 })

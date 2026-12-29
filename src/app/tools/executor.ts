@@ -4,6 +4,7 @@ import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/inde
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
+import { ReportArgs, type Receipt, type StepBinding, type StepReport } from '../../executor/workflow/contracts.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
@@ -18,6 +19,29 @@ export interface ExecutorToolsHost {
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   sendReplies(): Promise<void>
+}
+
+export interface WorkflowToolsHost {
+  readonly resources: ResourceHost
+  readonly workflow: { report(binding: StepBinding, args: StepReport, signal: AbortSignal): Receipt }
+}
+
+/** Build the narrow business tools (`orchestrator_read` scoped to the ticket and `report_step`) for one workflow step session. */
+export function workflowStepTools(host: WorkflowToolsHost, binding: StepBinding): Tool[] {
+  const { ticketId, sessionId } = binding
+  return [
+    readTool(
+      'Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
+      true,
+      (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal, sessionId),
+    ),
+    tool({
+      name: 'report_step',
+      description: 'Submit the result of this workflow step when done. Provide outcome only for branching steps; provide note or Markdown document according to the step output format.',
+      schema: ReportArgs,
+      execute: async (args, signal) => host.workflow.report(binding, args, signal),
+    }),
+  ]
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
