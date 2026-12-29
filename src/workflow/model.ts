@@ -329,31 +329,33 @@ export function inspectGraph(def: Definition): Inspection {
   }
 
   // Phase 4: verify non-self back targets and review_of targets are forward ancestors.
-  const reachCache = new Map<StepId, Set<StepId>>()
-  const reaches = (from: StepId, to: StepId): boolean => {
-    let set = reachCache.get(from)
-    if (!set) {
-      set = forwardReachable(from, outgoing)
-      reachCache.set(from, set)
+  if (!hasBrokenEdge) {
+    const reachCache = new Map<StepId, Set<StepId>>()
+    const reaches = (from: StepId, to: StepId): boolean => {
+      let set = reachCache.get(from)
+      if (!set) {
+        set = forwardReachable(from, outgoing)
+        reachCache.set(from, set)
+      }
+      return set.has(to)
     }
-    return set.has(to)
-  }
 
-  for (const check of backChecks) {
-    if (!reaches(check.target, check.source)) {
-      issues.push({
-        path: ['steps', check.stepIndex, 'branches', check.branchIndex, 'to'],
-        message: `Back target "${check.target}" cannot reach "${check.source}" along forward edges`,
-      })
+    for (const check of backChecks) {
+      if (!reaches(check.target, check.source)) {
+        issues.push({
+          path: ['steps', check.stepIndex, 'branches', check.branchIndex, 'to'],
+          message: `Back target "${check.target}" cannot reach "${check.source}" along forward edges`,
+        })
+      }
     }
-  }
 
-  for (const check of reviewChecks) {
-    if (!reaches(check.target, check.source)) {
-      issues.push({
-        path: ['steps', check.stepIndex, 'options', 'review_of', check.reviewIndex],
-        message: `review_of target "${check.target}" is not a forward ancestor of "${check.source}"`,
-      })
+    for (const check of reviewChecks) {
+      if (!reaches(check.target, check.source)) {
+        issues.push({
+          path: ['steps', check.stepIndex, 'options', 'review_of', check.reviewIndex],
+          message: `review_of target "${check.target}" is not a forward ancestor of "${check.source}"`,
+        })
+      }
     }
   }
 

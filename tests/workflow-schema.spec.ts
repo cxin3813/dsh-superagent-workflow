@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ZodError } from 'zod'
+import { ZodError, type z } from 'zod'
 import { parseWorkflowYaml, WorkflowSchema } from '../src/workflow/schema.ts'
 
 const SECTION_3_YAML = `
@@ -163,70 +163,119 @@ steps:
     expect(() => parseWorkflowYaml(overByOne)).toThrow(SyntaxError)
   })
 
-  it.each<[string, string]>([
-    ['format 1', 'format: 1\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }'],
-    ['format string "2"', 'format: "2"\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }'],
-    ['missing format', 'name: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }'],
-    ['empty steps', 'format: 2\nname: A\ndescription: B\nsteps: []'],
+function flattenZodIssues(issues: readonly z.core.$ZodIssue[], prefix: (string | number)[] = []): {
+  path: (string | number)[]
+  code: string
+  message: string
+  keys?: readonly string[]
+}[] {
+  return issues.flatMap(issue => {
+    const segs = issue.path.filter((s): s is string | number => typeof s === 'string' || typeof s === 'number')
+    const full = [...prefix, ...segs]
+    const entry = {
+      path: full,
+      code: issue.code,
+      message: issue.message,
+      ...('keys' in issue && Array.isArray(issue.keys) ? { keys: issue.keys as readonly string[] } : {}),
+    }
+    if (issue.code === 'invalid_union' && 'errors' in issue) {
+      return [entry, ...issue.errors.flatMap(branch => flattenZodIssues(branch, full))]
+    }
+    return [entry]
+  })
+}
+
+function expectZodFailure(source: string, expectedPath: (string | number)[], expectedMatch?: { code?: string; message?: string | RegExp; key?: string }) {
+  let caught: unknown
+  try {
+    parseWorkflowYaml(source)
+  } catch (error) {
+    caught = error
+  }
+  expect(caught).toBeInstanceOf(ZodError)
+  const flattened = flattenZodIssues((caught as ZodError).issues)
+  const matching = flattened.filter(item =>
+    item.path.length === expectedPath.length && item.path.every((seg, i) => seg === expectedPath[i]),
+  )
+  expect(matching.length).toBeGreaterThan(0)
+  if (expectedMatch?.code) {
+    expect(matching.some(item => item.code === expectedMatch.code)).toBe(true)
+  }
+  if (expectedMatch?.message !== undefined) {
+    const matcher = expectedMatch.message
+    expect(matching.some(item => typeof matcher === 'string' ? item.message.includes(matcher) : matcher.test(item.message))).toBe(true)
+  }
+  if (expectedMatch?.key) {
+    expect(matching.some(item => item.keys?.includes(expectedMatch.key!))).toBe(true)
+  }
+}
+
+  it.each<[string, string, (string | number)[], { code?: string; message?: string | RegExp; key?: string }?]>([
+    ['format 1', 'format: 1\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }', ['format'], { code: 'invalid_value' }],
+    ['format string "2"', 'format: "2"\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }', ['format'], { code: 'invalid_value' }],
+    ['missing format', 'name: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P, next: done }', ['format'], { code: 'invalid_value' }],
+    ['empty steps', 'format: 2\nname: A\ndescription: B\nsteps: []', ['steps'], { code: 'too_small' }],
     [
       '31 steps',
       `format: 2\nname: A\ndescription: B\nsteps:\n${Array.from({ length: 31 }, (_, i) =>
         `  - { id: s-${i + 1}, name: S${i + 1}, prompt: P, next: ${i === 30 ? 'done' : `s-${i + 2}`} }`).join('\n')}`,
+      ['steps'],
+      { code: 'too_big' },
     ],
-    ['unknown top-level field', minimalYaml({ top: 'agent: claude' })],
-    ['unknown limits field', minimalYaml({ limits: 'limits: { send_back: 1, retries: 2 }' })],
-    ['unknown step field', minimalYaml({ step: '    next: done\n    agent: codex' })],
-    ['unknown option field', minimalYaml({ step: '    options: { model: gpt-5 }\n    next: done' })],
-    ['uppercase step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: Fix, name: A, prompt: P, next: done }'],
-    ['underscore step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: fix_it, name: A, prompt: P, next: done }'],
-    ['leading digit step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: 1fix, name: A, prompt: P, next: done }'],
-    ['double hyphen step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: fix--it, name: A, prompt: P, next: done }'],
-    ['reserved id done', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: done, name: A, prompt: P, next: dropped }'],
-    ['reserved id dropped', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: dropped, name: A, prompt: P, next: done }'],
-    ['blank prompt', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: "   ", next: done }'],
-    ['blank label', minimalYaml({ step: '    branches:\n      - { label: "  ", end: done }' })],
-    ['outer whitespace label', minimalYaml({ step: '    branches:\n      - { label: " ok ", end: done }' })],
-    ['outer whitespace model_hint', minimalYaml({ step: '    options: { model_hint: " fast" }\n    next: done' })],
-    ['both next and branches', minimalYaml({ step: '    next: done\n    branches:\n      - { label: ok, end: done }' })],
-    ['neither next nor branches', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P }'],
-    ['branch with both to and end', minimalYaml({ step: '    branches:\n      - { label: ok, to: start, end: done }' })],
-    ['branch with neither to nor end', minimalYaml({ step: '    branches:\n      - { label: ok }' })],
-    ['empty branches array', minimalYaml({ step: '    branches: []' })],
-  ])('rejects invalid structure: %s', (_label, source) => {
-    expect(() => parseWorkflowYaml(source)).toThrow(ZodError)
+    ['unknown top-level field', minimalYaml({ top: 'agent: claude' }), [], { code: 'unrecognized_keys', key: 'agent' }],
+    ['unknown limits field', minimalYaml({ limits: 'limits: { send_back: 1, retries: 2 }' }), ['limits'], { code: 'unrecognized_keys', key: 'retries' }],
+    ['unknown step field', minimalYaml({ step: '    next: done\n    agent: codex' }), ['steps', 0], { code: 'unrecognized_keys', key: 'agent' }],
+    ['unknown option field', minimalYaml({ step: '    options: { model: gpt-5 }\n    next: done' }), ['steps', 0, 'options'], { code: 'unrecognized_keys', key: 'model' }],
+    ['uppercase step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: Fix, name: A, prompt: P, next: done }', ['steps', 0, 'id'], { code: 'invalid_format' }],
+    ['underscore step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: fix_it, name: A, prompt: P, next: done }', ['steps', 0, 'id'], { code: 'invalid_format' }],
+    ['leading digit step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: 1fix, name: A, prompt: P, next: done }', ['steps', 0, 'id'], { code: 'invalid_format' }],
+    ['double hyphen step id', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: fix--it, name: A, prompt: P, next: done }', ['steps', 0, 'id'], { code: 'invalid_format' }],
+    ['reserved id done', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: done, name: A, prompt: P, next: dropped }', ['steps', 0, 'id'], { message: 'Reserved end' }],
+    ['reserved id dropped', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: dropped, name: A, prompt: P, next: done }', ['steps', 0, 'id'], { message: 'Reserved end' }],
+    ['blank prompt', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: "   ", next: done }', ['steps', 0, 'prompt'], { message: 'Blank text' }],
+    ['blank label', minimalYaml({ step: '    branches:\n      - { label: "  ", end: done }' }), ['steps', 0, 'branches', 0, 'label'], { message: 'Blank text' }],
+    ['outer whitespace label', minimalYaml({ step: '    branches:\n      - { label: " ok ", end: done }' }), ['steps', 0, 'branches', 0, 'label'], { message: 'Outer whitespace' }],
+    ['outer whitespace model_hint', minimalYaml({ step: '    options: { model_hint: " fast" }\n    next: done' }), ['steps', 0, 'options', 'model_hint'], { message: 'Outer whitespace' }],
+    ['both next and branches', minimalYaml({ step: '    next: done\n    branches:\n      - { label: ok, end: done }' }), ['steps', 0], { code: 'unrecognized_keys' }],
+    ['neither next nor branches', 'format: 2\nname: A\ndescription: B\nsteps:\n  - { id: a, name: A, prompt: P }', ['steps', 0], { code: 'invalid_union' }],
+    ['branch with both to and end', minimalYaml({ step: '    branches:\n      - { label: ok, to: start, end: done }' }), ['steps', 0, 'branches', 0], { code: 'unrecognized_keys' }],
+    ['branch with neither to nor end', minimalYaml({ step: '    branches:\n      - { label: ok }' }), ['steps', 0, 'branches', 0], { code: 'invalid_union' }],
+    ['empty branches array', minimalYaml({ step: '    branches: []' }), ['steps', 0, 'branches'], { code: 'too_small' }],
+  ])('rejects invalid structure: %s', (_label, source, path, match) => {
+    expectZodFailure(source, path, match)
   })
 
-  it.each<[string, string]>([
-    ['parallel 0', minimalYaml({ limits: 'limits: { parallel: 0 }' })],
-    ['parallel 13', minimalYaml({ limits: 'limits: { parallel: 13 }' })],
-    ['send_back 0', minimalYaml({ limits: 'limits: { send_back: 0 }' })],
-    ['send_back negative', minimalYaml({ limits: 'limits: { send_back: -1 }' })],
-    ['send_back float', minimalYaml({ limits: 'limits: { send_back: 1.5 }' })],
-    ['send_back quoted string', minimalYaml({ limits: 'limits: { send_back: "1" }' })],
-    ['send_back unsafe integer', minimalYaml({ limits: 'limits: { send_back: 9007199254740992 }' })],
-    ['max_rounds 0', minimalYaml({ limits: 'limits: { max_rounds: 0 }' })],
-    ['max_rounds negative', minimalYaml({ limits: 'limits: { max_rounds: -2 }' })],
-    ['max_rounds float', minimalYaml({ limits: 'limits: { max_rounds: 2.5 }' })],
-    ['max_rounds quoted', minimalYaml({ limits: 'limits: { max_rounds: "3" }' })],
-    ['max_rounds unsafe integer', minimalYaml({ limits: 'limits: { max_rounds: 9007199254740992 }' })],
-    ['max_minutes 0', minimalYaml({ limits: 'limits: { max_minutes: 0 }' })],
-    ['max_minutes negative', minimalYaml({ limits: 'limits: { max_minutes: -5 }' })],
-    ['max_minutes float', minimalYaml({ limits: 'limits: { max_minutes: 0.5 }' })],
-    ['max_minutes quoted', minimalYaml({ limits: 'limits: { max_minutes: "10" }' })],
-    ['max_minutes unsafe integer', minimalYaml({ limits: 'limits: { max_minutes: 9007199254740992 }' })],
-    ['branch limit 0', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 0 }' })],
-    ['branch limit negative', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: -1 }' })],
-    ['branch limit float', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 1.2 }' })],
-    ['branch limit quoted', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: "1" }' })],
-    ['branch limit unsafe integer', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 9007199254740992 }' })],
-    ['invalid mode', minimalYaml({ step: '    mode: manual\n    next: done' })],
-    ['invalid output', minimalYaml({ step: '    output: json\n    next: done' })],
-    ['invalid permission', minimalYaml({ step: '    options: { permission: full }\n    next: done' })],
-    ['input mode with options', minimalYaml({ step: '    mode: input\n    options: { role: reviewer }\n    next: done' })],
-    ['auto mode with input', minimalYaml({ step: '    mode: auto\n    input: { required: true }\n    next: done' })],
-    ['review mode with input', minimalYaml({ step: '    mode: review\n    input: { placeholder: note }\n    next: done' })],
-  ])('rejects invalid numeric, enum or mode/field combination: %s', (_label, source) => {
-    expect(() => parseWorkflowYaml(source)).toThrow(ZodError)
+  it.each<[string, string, (string | number)[], { code?: string; message?: string | RegExp }?]>([
+    ['parallel 0', minimalYaml({ limits: 'limits: { parallel: 0 }' }), ['limits', 'parallel'], { code: 'too_small' }],
+    ['parallel 13', minimalYaml({ limits: 'limits: { parallel: 13 }' }), ['limits', 'parallel'], { code: 'too_big' }],
+    ['send_back 0', minimalYaml({ limits: 'limits: { send_back: 0 }' }), ['limits', 'send_back'], { code: 'too_small' }],
+    ['send_back negative', minimalYaml({ limits: 'limits: { send_back: -1 }' }), ['limits', 'send_back'], { code: 'too_small' }],
+    ['send_back float', minimalYaml({ limits: 'limits: { send_back: 1.5 }' }), ['limits', 'send_back'], { code: 'invalid_type' }],
+    ['send_back quoted string', minimalYaml({ limits: 'limits: { send_back: "1" }' }), ['limits', 'send_back'], { code: 'invalid_type' }],
+    ['send_back unsafe integer', minimalYaml({ limits: 'limits: { send_back: 9007199254740992 }' }), ['limits', 'send_back'], { code: 'too_big' }],
+    ['max_rounds 0', minimalYaml({ limits: 'limits: { max_rounds: 0 }' }), ['limits', 'max_rounds'], { code: 'too_small' }],
+    ['max_rounds negative', minimalYaml({ limits: 'limits: { max_rounds: -2 }' }), ['limits', 'max_rounds'], { code: 'too_small' }],
+    ['max_rounds float', minimalYaml({ limits: 'limits: { max_rounds: 2.5 }' }), ['limits', 'max_rounds'], { code: 'invalid_type' }],
+    ['max_rounds quoted', minimalYaml({ limits: 'limits: { max_rounds: "3" }' }), ['limits', 'max_rounds'], { code: 'invalid_type' }],
+    ['max_rounds unsafe integer', minimalYaml({ limits: 'limits: { max_rounds: 9007199254740992 }' }), ['limits', 'max_rounds'], { code: 'too_big' }],
+    ['max_minutes 0', minimalYaml({ limits: 'limits: { max_minutes: 0 }' }), ['limits', 'max_minutes'], { code: 'too_small' }],
+    ['max_minutes negative', minimalYaml({ limits: 'limits: { max_minutes: -5 }' }), ['limits', 'max_minutes'], { code: 'too_small' }],
+    ['max_minutes float', minimalYaml({ limits: 'limits: { max_minutes: 0.5 }' }), ['limits', 'max_minutes'], { code: 'invalid_type' }],
+    ['max_minutes quoted', minimalYaml({ limits: 'limits: { max_minutes: "10" }' }), ['limits', 'max_minutes'], { code: 'invalid_type' }],
+    ['max_minutes unsafe integer', minimalYaml({ limits: 'limits: { max_minutes: 9007199254740992 }' }), ['limits', 'max_minutes'], { code: 'too_big' }],
+    ['branch limit 0', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 0 }' }), ['steps', 0, 'branches', 1, 'limit'], { code: 'too_small' }],
+    ['branch limit negative', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: -1 }' }), ['steps', 0, 'branches', 1, 'limit'], { code: 'too_small' }],
+    ['branch limit float', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 1.2 }' }), ['steps', 0, 'branches', 1, 'limit'], { code: 'invalid_type' }],
+    ['branch limit quoted', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: "1" }' }), ['steps', 0, 'branches', 1, 'limit'], { code: 'invalid_type' }],
+    ['branch limit unsafe integer', minimalYaml({ step: '    branches:\n      - { label: ok, end: done }\n      - { label: retry, to: start, limit: 9007199254740992 }' }), ['steps', 0, 'branches', 1, 'limit'], { code: 'too_big' }],
+    ['invalid mode', minimalYaml({ step: '    mode: manual\n    next: done' }), ['steps', 0, 'mode'], { code: 'invalid_value' }],
+    ['invalid output', minimalYaml({ step: '    output: json\n    next: done' }), ['steps', 0, 'output'], { code: 'invalid_value' }],
+    ['invalid permission', minimalYaml({ step: '    options: { permission: full }\n    next: done' }), ['steps', 0, 'options', 'permission'], { code: 'invalid_value' }],
+    ['input mode with options', minimalYaml({ step: '    mode: input\n    options: { role: reviewer }\n    next: done' }), ['steps', 0, 'options'], { code: 'custom', message: 'Input steps cannot declare options' }],
+    ['auto mode with input', minimalYaml({ step: '    mode: auto\n    input: { required: true }\n    next: done' }), ['steps', 0, 'input'], { code: 'custom', message: 'Only input steps may declare input' }],
+    ['review mode with input', minimalYaml({ step: '    mode: review\n    input: { placeholder: note }\n    next: done' }), ['steps', 0, 'input'], { code: 'custom', message: 'Only input steps may declare input' }],
+  ])('rejects invalid numeric, enum or mode/field combination: %s', (_label, source, path, match) => {
+    expectZodFailure(source, path, match)
   })
 
   it('validates decoded unknown objects through WorkflowSchema.parse', () => {

@@ -218,7 +218,7 @@ describe('workflow deterministic router', () => {
     }
   })
 
-  it('batches nested fan-out according to parallel cap and lets dropped win over done in the same batch', () => {
+  it('batches wide fan-out according to parallel cap and lets dropped win over done in the same batch', () => {
     const wide = workflow([
       { id: 'start', name: 'Start', prompt: 'P', next: ['a', 'b', 'c', 'd'] },
       { id: 'a', name: 'A', prompt: 'P', next: 'end-step' },
@@ -263,6 +263,75 @@ describe('workflow deterministic router', () => {
     const dropWins = report(mixed, report(mixed, m1.state, 'left', 2, 'drop').state, 'right', 3, 'done')
     expect(dropWins.state.status).toEqual({ kind: 'dropped' })
     expect(dropWins.start).toEqual([])
+  })
+
+  it('handles nested fan-out and inner/outer joins once regardless of report order and parallel cap', () => {
+    // Nested fork on one arm: fork -> [a, b], a -> [a1, a2], a1/a2 -> ja, ja & b -> join.
+    const nested = workflow([
+      { id: 'fork', name: 'Fork', prompt: 'P', next: ['a', 'b'] },
+      { id: 'a', name: 'A', prompt: 'P', next: ['a1', 'a2'] },
+      { id: 'b', name: 'B', prompt: 'P', next: 'join' },
+      { id: 'a1', name: 'A1', prompt: 'P', next: 'ja' },
+      { id: 'a2', name: 'A2', prompt: 'P', next: 'ja' },
+      { id: 'ja', name: 'JA', prompt: 'P', next: 'join' },
+      { id: 'join', name: 'Join', prompt: 'P', next: 'done' },
+    ], { parallel: 2 })
+
+    for (const [abOrder, innerOrder] of [
+      [['a', 'b'], ['a1', 'a2']],
+      [['b', 'a'], ['a1', 'a2']],
+      [['a', 'b'], ['a2', 'a1']],
+      [['b', 'a'], ['a2', 'a1']],
+    ] as const) {
+      let state = report(nested, begin(nested).state, 'fork', 1).state
+      expect(state.batch).toEqual([{ step: 'a', round: 2 }, { step: 'b', round: 3 }])
+
+      const abRounds = { a: 2, b: 3 } as const
+      const afterFirstAb = report(nested, state, abOrder[0], abRounds[abOrder[0]])
+      expect(afterFirstAb.start).toEqual([])
+      const afterAb = report(nested, afterFirstAb.state, abOrder[1], abRounds[abOrder[1]])
+      expect(afterAb.start).toEqual([{ step: 'a1', round: 4 }, { step: 'a2', round: 5 }])
+
+      const innerRounds = { a1: 4, a2: 5 } as const
+      const afterFirstInner = report(nested, afterAb.state, innerOrder[0], innerRounds[innerOrder[0]])
+      expect(afterFirstInner.start).toEqual([])
+      const afterInner = report(nested, afterFirstInner.state, innerOrder[1], innerRounds[innerOrder[1]])
+      expect(afterInner.start).toEqual([{ step: 'ja', round: 6 }])
+
+      const afterJa = report(nested, afterInner.state, 'ja', 6)
+      expect(afterJa.start).toEqual([{ step: 'join', round: 7 }])
+      const done = report(nested, afterJa.state, 'join', 7)
+      expect(done.state.status).toEqual({ kind: 'done' })
+      expect(done.state.rounds).toBe(7)
+    }
+
+    // Dual nested fan-out exceeding parallel=2: fork -> [a, b], a -> [a1, a2], b -> [b1, b2].
+    const dualNested = workflow([
+      { id: 'fork', name: 'Fork', prompt: 'P', next: ['a', 'b'] },
+      { id: 'a', name: 'A', prompt: 'P', next: ['a1', 'a2'] },
+      { id: 'b', name: 'B', prompt: 'P', next: ['b1', 'b2'] },
+      { id: 'a1', name: 'A1', prompt: 'P', next: 'ja' },
+      { id: 'a2', name: 'A2', prompt: 'P', next: 'ja' },
+      { id: 'b1', name: 'B1', prompt: 'P', next: 'jb' },
+      { id: 'b2', name: 'B2', prompt: 'P', next: 'jb' },
+      { id: 'ja', name: 'JA', prompt: 'P', next: 'join' },
+      { id: 'jb', name: 'JB', prompt: 'P', next: 'join' },
+      { id: 'join', name: 'Join', prompt: 'P', next: 'done' },
+    ], { parallel: 2 })
+
+    const d1 = report(dualNested, begin(dualNested).state, 'fork', 1)
+    expect(d1.start).toEqual([{ step: 'a', round: 2 }, { step: 'b', round: 3 }])
+    const d2 = report(dualNested, report(dualNested, d1.state, 'b', 3).state, 'a', 2)
+    expect(d2.start).toEqual([{ step: 'a1', round: 4 }, { step: 'a2', round: 5 }])
+    // After a1/a2 complete, ready is [b1, b2, ja] in declaration order; parallel=2 starts [b1, b2] first.
+    const d3 = report(dualNested, report(dualNested, d2.state, 'a2', 5).state, 'a1', 4)
+    expect(d3.start).toEqual([{ step: 'b1', round: 6 }, { step: 'b2', round: 7 }])
+    // After b1/b2 complete, both ja and jb are ready and run in one batch.
+    const d4 = report(dualNested, report(dualNested, d3.state, 'b1', 6).state, 'b2', 7)
+    expect(d4.start).toEqual([{ step: 'ja', round: 8 }, { step: 'jb', round: 9 }])
+    const d5 = report(dualNested, report(dualNested, d4.state, 'jb', 9).state, 'ja', 8)
+    expect(d5.start).toEqual([{ step: 'join', round: 10 }])
+    expect(report(dualNested, d5.state, 'join', 10).state.status).toEqual({ kind: 'done' })
   })
 
   it('tracks independent per-edge send_back budgets, branch switches, partial/dual arm rework, and inactive_back', () => {
@@ -370,6 +439,181 @@ describe('workflow deterministic router', () => {
     const switchedFast = report(skipBack, backToGate.state, 'gate', 4, 'fast')
     expect(switchedFast.start).toEqual([{ step: 'check', round: 5 }])
     expect(report(skipBack, switchedFast.state, 'check', 5, 'ok').state.status).toEqual({ kind: 'done' })
+  })
+
+  it('validates all back routes atomically in a batch without partially committing sibling backs or results', () => {
+    const arms = workflow([
+      { id: 'fork', name: 'Fork', prompt: 'P', next: ['l1', 'r1'] },
+      { id: 'l1', name: 'L1', prompt: 'P', next: 'l2' },
+      { id: 'r1', name: 'R1', prompt: 'P', next: 'r2' },
+      {
+        id: 'l2', name: 'L2', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'retry', to: 'l1', limit: 1 },
+        ],
+      },
+      {
+        id: 'r2', name: 'R2', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'retry', to: 'r1', limit: 2 },
+        ],
+      },
+      { id: 'join', name: 'Join', prompt: 'P', next: 'done' },
+    ], { parallel: 2 })
+
+    // Run once: fork#1 -> [l1#2, r1#3] -> [l2#4, r2#5] -> both retry (l2 uses 1/1, r2 uses 1/2).
+    const s1 = report(arms, begin(arms).state, 'fork', 1)
+    const s2 = report(arms, report(arms, s1.state, 'l1', 2).state, 'r1', 3)
+    const s3 = report(arms, report(arms, s2.state, 'l2', 4, 'retry').state, 'r2', 5, 'retry')
+    // Re-run both arms to reach [l2#8, r2#9] with backs: l2=1 (at limit), r2=1 (1 remaining).
+    const s4 = report(arms, report(arms, s3.state, 'l1', 6).state, 'r1', 7)
+    expect(s4.start).toEqual([{ step: 'l2', round: 8 }, { step: 'r2', round: 9 }])
+    const beforeFail = s4.state
+
+    // Both report retry in the same batch: l2 fails limit=1, so r2 must NOT increment to 2 and completed must not change.
+    const failedLeft = report(arms, report(arms, beforeFail, 'l2', 8, 'retry').state, 'r2', 9, 'retry')
+    expect(failedLeft.ok).toBe(true)
+    expect(failedLeft.state.status).toEqual({ kind: 'limited', by: 'send_back', step: 'l2', label: 'retry' })
+    expect(failedLeft.state.backs).toBe(beforeFail.backs)
+    expect(failedLeft.state.backs.get('l2')?.get('retry')).toBe(1)
+    expect(failedLeft.state.backs.get('r2')?.get('retry')).toBe(1)
+    expect(failedLeft.state.completed).toBe(beforeFail.completed)
+    expect(failedLeft.start).toEqual([])
+
+    // Reverse case: earlier step (l2) is valid (0/2), later step (r2) is exhausted (1/1) -> neither commits.
+    const reverseArms = workflow([
+      { id: 'fork', name: 'Fork', prompt: 'P', next: ['l1', 'r1'] },
+      { id: 'l1', name: 'L1', prompt: 'P', next: 'l2' },
+      { id: 'r1', name: 'R1', prompt: 'P', next: 'r2' },
+      {
+        id: 'l2', name: 'L2', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'retry', to: 'l1', limit: 2 },
+        ],
+      },
+      {
+        id: 'r2', name: 'R2', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'retry', to: 'r1', limit: 1 },
+        ],
+      },
+      { id: 'join', name: 'Join', prompt: 'P', next: 'done' },
+    ], { parallel: 2 })
+
+    const r1 = report(reverseArms, begin(reverseArms).state, 'fork', 1)
+    const r2 = report(reverseArms, report(reverseArms, r1.state, 'l1', 2).state, 'r1', 3)
+    const r3 = report(reverseArms, report(reverseArms, r2.state, 'l2', 4, 'retry').state, 'r2', 5, 'retry')
+    const r4 = report(reverseArms, report(reverseArms, r3.state, 'l1', 6).state, 'r1', 7)
+    const beforeRightFail = r4.state
+
+    const failedRight = report(reverseArms, report(reverseArms, beforeRightFail, 'l2', 8, 'retry').state, 'r2', 9, 'retry')
+    expect(failedRight.state.status).toEqual({ kind: 'limited', by: 'send_back', step: 'r2', label: 'retry' })
+    expect(failedRight.state.backs).toBe(beforeRightFail.backs)
+    expect(failedRight.state.backs.get('l2')?.get('retry')).toBe(1)
+    expect(failedRight.state.backs.get('r2')?.get('retry')).toBe(1)
+    expect(failedRight.state.completed).toBe(beforeRightFail.completed)
+    expect(failedRight.start).toEqual([])
+  })
+
+  it('enforces settlement failure priority (dropped > inactive_back > send_back) and earliest declaration tie-breaking', () => {
+    // Two parallel arms where each arm can skip its prep step (enabling inactive_back), exhaust send_back, or drop.
+    const graph = workflow([
+      { id: 'fork', name: 'Fork', prompt: 'P', next: ['lgate', 'rgate'] },
+      {
+        id: 'lgate', name: 'LGate', prompt: 'P',
+        branches: [
+          { label: 'fast', to: 'lcheck' },
+          { label: 'slow', to: 'lprep' },
+        ],
+      },
+      {
+        id: 'rgate', name: 'RGate', prompt: 'P',
+        branches: [
+          { label: 'fast', to: 'rcheck' },
+          { label: 'slow', to: 'rprep' },
+        ],
+      },
+      { id: 'lprep', name: 'LPrep', prompt: 'P', next: 'lcheck' },
+      { id: 'rprep', name: 'RPrep', prompt: 'P', next: 'rcheck' },
+      {
+        id: 'lcheck', name: 'LCheck', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'drop', end: 'dropped' },
+          { label: 'retry-self', to: 'lcheck', limit: 1 },
+          { label: 'redo-prep', to: 'lprep', limit: 1 },
+        ],
+      },
+      {
+        id: 'rcheck', name: 'RCheck', prompt: 'P',
+        branches: [
+          { label: 'ok', to: 'join' },
+          { label: 'drop', end: 'dropped' },
+          { label: 'retry-self', to: 'rcheck', limit: 1 },
+          { label: 'redo-prep', to: 'rprep', limit: 1 },
+        ],
+      },
+      { id: 'join', name: 'Join', prompt: 'P', next: 'done' },
+    ], { parallel: 2 })
+
+    // Reach [lcheck, rcheck] with both lprep and rprep skipped, and exhaust both self-retry limits (1/1 each).
+    const s1 = report(graph, begin(graph).state, 'fork', 1) // [lgate#2, rgate#3]
+    const s2 = report(graph, report(graph, s1.state, 'lgate', 2, 'fast').state, 'rgate', 3, 'fast') // [lcheck#4, rcheck#5]
+    const s3 = report(graph, report(graph, s2.state, 'lcheck', 4, 'retry-self').state, 'rcheck', 5, 'retry-self') // [lcheck#6, rcheck#7]
+    const readyAtLimit = s3.state
+    expect(readyAtLimit.batch).toEqual([{ step: 'lcheck', round: 6 }, { step: 'rcheck', round: 7 }])
+    expect(readyAtLimit.backs.get('lcheck')?.get('retry-self')).toBe(1)
+    expect(readyAtLimit.backs.get('rcheck')?.get('retry-self')).toBe(1)
+
+    // 1) inactive_back (rcheck, declared later) beats send_back limit (lcheck, declared earlier).
+    const inactiveBeatsLimit = report(
+      graph,
+      report(graph, readyAtLimit, 'lcheck', 6, 'retry-self').state,
+      'rcheck', 7, 'redo-prep',
+    )
+    expect(inactiveBeatsLimit.state.status).toEqual({
+      kind: 'blocked', by: 'inactive_back', step: 'rcheck', target: 'rprep',
+    })
+    expect(inactiveBeatsLimit.state.backs).toBe(readyAtLimit.backs)
+
+    // 2) Two send_back limits in the same batch pick the earliest declared step (lcheck), even if rcheck reports first.
+    const bothLimited = report(
+      graph,
+      report(graph, readyAtLimit, 'rcheck', 7, 'retry-self').state,
+      'lcheck', 6, 'retry-self',
+    )
+    expect(bothLimited.state.status).toEqual({
+      kind: 'limited', by: 'send_back', step: 'lcheck', label: 'retry-self',
+    })
+
+    // 3) Two inactive_back failures in the same batch pick the earliest declared step (lcheck).
+    const bothInactive = report(
+      graph,
+      report(graph, readyAtLimit, 'rcheck', 7, 'redo-prep').state,
+      'lcheck', 6, 'redo-prep',
+    )
+    expect(bothInactive.state.status).toEqual({
+      kind: 'blocked', by: 'inactive_back', step: 'lcheck', target: 'lprep',
+    })
+
+    // 4) dropped (rcheck) beats send_back limit (lcheck) and also beats inactive_back (lcheck).
+    const dropBeatsLimit = report(
+      graph,
+      report(graph, readyAtLimit, 'lcheck', 6, 'retry-self').state,
+      'rcheck', 7, 'drop',
+    )
+    expect(dropBeatsLimit.state.status).toEqual({ kind: 'dropped' })
+
+    const dropBeatsInactive = report(
+      graph,
+      report(graph, readyAtLimit, 'lcheck', 6, 'redo-prep').state,
+      'rcheck', 7, 'drop',
+    )
+    expect(dropBeatsInactive.state.status).toEqual({ kind: 'dropped' })
   })
 
   it('enforces max_rounds atomically per batch, prioritizes send_back over max_rounds, and cancels only unreported turns on abort', () => {
