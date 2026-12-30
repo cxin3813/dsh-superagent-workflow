@@ -35,6 +35,7 @@ import {
   sourceTrigger,
   triggerMessage,
 } from '../dsh.ts'
+import { WorkflowLibraryError } from './approval.ts'
 import {
   Decision,
   ReportArgs,
@@ -161,21 +162,47 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     })
   }
 
-  /** Synchronous `Executor.start`: inserts the initial `Run` and `BatchRecord` once and enqueues its `workflow` effect. */
+  /** Read-only preflight used before either explicit retry can replace an assignment. */
+  assertStartable(ticketId: string): void {
+    const { store } = this.host
+    if (!store.workflows.isBound(ticketId)) return
+    this.host.authorize(ticketId)
+    const ticket = store.tickets.get(ticketId)
+    const latest = ticket && latestAssignment(ticket)
+    if (latest) this.readRun(ticketId, latest.id)
+  }
+
+  /** On revocation, check only that version's active runs, including paused or human-waiting runs. */
+  recheckVersion(key: string, version: number): void {
+    for (const { ticketId, assignmentId } of this.host.store.workflows.assignmentsForVersion(key, version)) {
+      this.checkAuthorization(ticketId, assignmentId)
+    }
+  }
+
+  /** Synchronous `Executor.start`: no failed authorization may unwind a passive Engine wake or input write. */
   start(ticket: Ticket, assignment: Assignment): void {
     const { store } = this.host
+    const enqueue = () => this.host.effects.enqueue('workflow', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
     let plan
+    let existing
     try {
       plan = store.workflows.plan(ticket.id)
+      if (!plan) throw new WorkflowCorruptError(`Workflow ticket ${ticket.id}: missing plan binding`)
+      existing = this.readRun(ticket.id, assignment.id)
+      this.host.authorize(ticket.id)
     } catch (error) {
-      if (error instanceof WorkflowCorruptError) {
-        this.host.effects.enqueue('workflow', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
-        return
+      if (error instanceof WorkflowCorruptError) { enqueue(); return }
+      if (!(error instanceof WorkflowLibraryError) || !plan) throw error
+      if (!existing) {
+        store.workflows.insert({
+          ticketId: ticket.id, assignmentId: assignment.id, plan, phase: 'blocked', revision: 0,
+          startedAt: this.now(), deadline: null, error: error.message,
+          state: { status: { kind: 'aborted' }, rounds: 0, batch: [], received: [], completed: new Map(), backs: new Map() },
+        })
       }
-      throw error
+      if (!existing || isLivePhase(existing.phase) || this.terminalReportDue(existing, ticket)) enqueue()
+      return
     }
-    if (!plan) throw new Error(`Ticket ${ticket.id} has no workflow binding`)
-    const existing = store.workflows.get(assignment.id)
     if (!existing) {
       const initial = begin(plan.definition)
       const startedAt = this.now()
@@ -283,7 +310,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (!latest || latest.id !== binding.assignmentId || latest.state === 'ended') {
           return { accepted: false, reason: `Assignment "${binding.assignmentId}" is no longer active.` }
         }
-        const run = store.workflows.get(binding.assignmentId)
+        const run = this.readRun(binding.ticketId, binding.assignmentId)
         if (!run) {
           return { accepted: false, reason: `Workflow run "${binding.assignmentId}" does not exist.` }
         }
@@ -293,6 +320,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (!isLivePhase(run.phase)) {
           return { accepted: false, reason: `Step "${binding.step}" round ${binding.round} cannot accept report in phase "${run.phase}".` }
         }
+        this.host.authorize(run.ticketId)
         const batch = this.ensureActiveBatch(run)
         if (batch.checkpoint.dropRound !== null) {
           return { accepted: false, reason: 'Workflow batch was dropped; sibling reports are no longer accepted.' }
@@ -378,6 +406,10 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         return { accepted: true }
       })
     } catch (error) {
+      if (error instanceof WorkflowLibraryError) {
+        this.handleAuthorizationFailure(binding.ticketId, binding.assignmentId, error)
+        return { accepted: false, reason: error.message }
+      }
       if (error instanceof WorkflowConflictError) {
         return { accepted: false, reason: 'Concurrent workflow update detected; report was not recorded.' }
       }
@@ -395,7 +427,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       this.submitDecision(ticketId, args)
       return { accepted: true }
     } catch (error) {
-      if (error instanceof WorkflowError) return { accepted: false, reason: error.message }
+      if (error instanceof WorkflowError || error instanceof WorkflowLibraryError || error instanceof WorkflowCorruptError) return { accepted: false, reason: error.message }
       throw error
     }
   }
@@ -408,6 +440,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const { store } = this.host
         const ticket = store.tickets.get(ticketId)
         const plan = store.workflows.plan(ticketId)
+        if (!plan && store.workflows.isBound(ticketId)) throw new WorkflowCorruptError(`Workflow ticket ${ticketId}: missing plan binding`)
         if (!ticket || !plan) throw new WorkflowError(404, 'Workflow ticket not found')
         const latest = latestAssignment(ticket)
         const run = store.workflows.get(args.assignment_id)
@@ -429,6 +462,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (!isLivePhase(run.phase)) {
           throw new WorkflowError(409, `Workflow run is no longer active (phase "${run.phase}")`)
         }
+        this.host.authorize(run.ticketId)
         const batch = this.ensureActiveBatch(run)
         if (batch.checkpoint.dropRound !== null) {
           throw new WorkflowError(409, 'Workflow batch has already been dropped')
@@ -577,6 +611,12 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         return { accepted: true as const }
       })
     } catch (error) {
+      if (error instanceof WorkflowLibraryError || error instanceof WorkflowCorruptError) {
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (ticket && latestAssignment(ticket)?.id === args.assignment_id) {
+          this.handleAuthorizationFailure(ticketId, args.assignment_id, error)
+        }
+      }
       if (error instanceof WorkflowConflictError) {
         throw new WorkflowError(409, error.message)
       }
@@ -589,9 +629,10 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     const { store } = this.host
     const ticket = store.tickets.get(ticketId)
     const plan = store.workflows.plan(ticketId)
+    if (!plan && store.workflows.isBound(ticketId)) throw new WorkflowCorruptError(`Workflow ticket ${ticketId}: missing plan binding`)
     if (!ticket || !plan) throw new WorkflowError(404, 'Workflow ticket not found')
     const assignmentId = latestAssignment(ticket)?.id ?? store.workflows.latestAssignmentId(ticketId)
-    const run = assignmentId ? store.workflows.get(assignmentId) : undefined
+    const run = assignmentId ? this.readRun(ticketId, assignmentId) : undefined
     if (!run) throw new WorkflowError(404, 'Workflow run not found')
 
     const activeBatch = isLivePhase(run.phase) ? store.workflows.activeBatch(run.assignmentId) : undefined
@@ -703,7 +744,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           signal!.throwIfAborted()
           const t = store.tickets.get(ticketId)
           const a = t && latestAssignment(t)
-          const r = store.workflows.get(assignmentId)
+          const r = this.readRun(ticketId, assignmentId)
           const b = store.workflows.activeBatch(assignmentId)
           if (!t || !liveTicket(t) || a?.id !== assignmentId || a.state === 'ended' || !r || !isLivePhase(r.phase) || !b || b.id !== batchId) {
             return undefined
@@ -712,12 +753,14 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           if (b.checkpoint.dropRound !== null) return undefined
           const tc = b.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
           if (!tc || tc.phase !== 'starting') return undefined
+          this.host.authorize(ticketId)
           return { ticket: t, run: r, batch: b }
         }
 
         // First turn establishes workspace directory (and Git baseline if managed) before admitting siblings.
         const workspace = started.ticket.execution?.directory ?? ''
         const workspaceExists = workspace ? await stat(workspace).then(() => true, () => false) : false
+        if (!checkStillStarting()) return
         if (!workspaceExists) {
           await this.host.prepareDirectory(started.ticket, signal)
         }
@@ -899,7 +942,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
               signal!.throwIfAborted()
               const t = store.tickets.get(ticketId)
               const a = t && latestAssignment(t)
-              const r = store.workflows.get(assignmentId)
+              const r = this.readRun(ticketId, assignmentId)
               const b = store.workflows.activeBatch(assignmentId)
               const tc = b?.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
               if (!t || !liveTicket(t) || a?.id !== assignmentId || !r || !isLivePhase(r.phase) || !b || b.id !== batchId || b.checkpoint.dropRound !== null || tc?.phase !== 'executing') {
@@ -908,6 +951,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
               if (r.deadline !== null && this.now() >= r.deadline) {
                 throw new Error('Workflow run expired before delivery')
               }
+              this.host.authorize(ticketId)
             },
             () => {
               // Zero-gap handoff from `slots.reserve(sessionId, 'launch')` to `liveSlots`.
@@ -927,6 +971,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
             throw error
           }
           if (signal.aborted) return
+          if (this.handleAuthorizationFailure(ticketId, assignmentId, error)) return
           this.failRun(ticketId, assignmentId, `Failed to prompt step "${step.id}": ${error instanceof Error ? error.message : String(error)}`, turn.round)
           return
         }
@@ -943,6 +988,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         }
         // Always check local `signal.aborted` (turnController may have already been removed by sibling cancellation).
         if (signal?.aborted) return
+        if (this.handleAuthorizationFailure(ticketId, assignmentId, error)) return
         const message = error instanceof Error ? error.message : String(error)
         if (/Workflow step model mismatch|session sandbox permissions could not be confirmed narrow/.test(message) || (error instanceof LaneError && error.kind !== 'git')) {
           this.blockRun(ticketId, assignmentId, message, turn.round)
@@ -1105,6 +1151,9 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           continue
         }
 
+        if (batch?.checkpoint.git.kind !== 'prepared' && batch?.checkpoint.git.kind !== 'publishing'
+          && !this.checkAuthorization(ticketId, assignmentId)) continue
+
         // Expired deadline.
         if (run.deadline !== null && this.now() >= run.deadline) {
           if (batch?.checkpoint.git.kind === 'publishing') {
@@ -1136,7 +1185,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         // Prepared or publishing batch: reconcile strictly via Section 7.3 B/T table.
         if (batch.checkpoint.git.kind === 'prepared' || batch.checkpoint.git.kind === 'publishing') {
           await this.cleanupSessions(store.workflows.sessions(assignmentId), 'Workflow resumed during publication window', false)
-          await this.reconcilePublishingOnResume(ticket, run, batch, false)
+          try { await this.reconcilePublishingOnResume(ticket, run, batch, false) }
+          catch (error) { if (!this.handleAuthorizationFailure(ticketId, assignmentId, error)) throw error }
           continue
         }
 
@@ -1183,43 +1233,39 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         store.workflows.saveBatch({ ...rec, resolution }, 'active')
       }
 
-      // 3. Re-queue open bound tickets with a pending latest assignment that has no run row yet.
+      // 3. Restore pending starts and terminal reports that did not get a chance to run.
       for (const ticket of store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
         if (!store.workflows.isBound(ticket.id)) continue
         const latest = latestAssignment(ticket)
-        if (!latest || seenAssignments.has(latest.id)) continue
-        let plan
-        try { plan = store.workflows.plan(ticket.id) }
+        if (!latest || latest.state === 'ended' || seenAssignments.has(latest.id)) continue
+        let existing: Run | undefined
+        try { existing = this.readRun(ticket.id, latest.id) }
         catch (error) {
-          if (error instanceof WorkflowCorruptError) {
-            this.isolateCorrupt(ticket.id, latest.id, error)
-            continue
-          }
-          throw error
+          if (!(error instanceof WorkflowCorruptError)) throw error
+          this.isolateCorrupt(ticket.id, latest.id, error)
+          continue
         }
-        if (!plan) continue
-        if (latest.state === 'pending' && !waitsForPerson(ticket)) {
-          let existing: Run | undefined
-          try { existing = store.workflows.get(latest.id) }
-          catch (error) {
-            if (error instanceof WorkflowCorruptError) {
-              this.isolateCorrupt(ticket.id, latest.id, error)
-              continue
-            }
-            throw error
+        if (existing && this.terminalReportDue(existing, ticket)) {
+          if (!this.host.effects.pending('workflow', latest.id)) {
+            this.host.effects.enqueue('workflow', latest.id, { ticketId: ticket.id, assignmentId: latest.id })
           }
-          if (!existing) store.atomic(() => { this.start(ticket, latest) })
+        } else if (!existing && latest.state === 'pending' && !waitsForPerson(ticket)) {
+          store.atomic(() => { this.start(ticket, latest) })
         }
       }
 
-      // 4. Drop stale `workflow` and `launch` effect rows.
-      const queuedWorkflows = store.db.prepare("SELECT key FROM effect WHERE kind = 'workflow'").all().map(row => String(row.key))
-      for (const assignmentId of queuedWorkflows) {
+      // 4. Drop stale effects without losing an unreported terminal run or a pending corrupt binding.
+      const queuedWorkflows = store.db.prepare("SELECT key, value FROM effect WHERE kind = 'workflow'").all()
+      for (const row of queuedWorkflows) {
+        const assignmentId = String(row.key)
         let run: Run | undefined
-        try { run = store.workflows.get(assignmentId) } catch { run = undefined }
-        const ticket = run ? store.tickets.get(run.ticketId) : undefined
+        try { run = store.workflows.get(assignmentId) }
+        catch (error) { if (!(error instanceof WorkflowCorruptError)) throw error }
+        const { ticketId } = JSON.parse(String(row.value)) as { ticketId: string }
+        const ticket = store.tickets.get(ticketId)
         const latest = ticket && latestAssignment(ticket)
-        if (!run || !isLivePhase(run.phase) || !ticket || !liveTicket(ticket) || latest?.id !== assignmentId) {
+        if (!ticket || !liveTicket(ticket) || latest?.id !== assignmentId || latest.state === 'ended'
+          || (run ? !isLivePhase(run.phase) && !this.terminalReportDue(run, ticket) : !store.workflows.isBound(ticketId))) {
           this.host.effects.cancel('workflow', assignmentId)
         }
       }
@@ -1245,14 +1291,15 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       }
       for (const batchKey of allPendingCleanup.values()) {
         if (protectedBatchIds.has(batchKey.id)) continue
+        const ticketId = store.workflows.ticketIdOfAssignment(batchKey.assignmentId)
+        if (ticketId && this.stopping.has(ticketId)) await this.waitStopping(ticketId)
         let rec: BatchRecord | undefined
         try { rec = store.workflows.batch(batchKey.assignmentId, batchKey.firstRound) }
         catch (error) {
           this.reportCleanupHealth(batchKey.id, `Skipping cleanup for corrupt batch record: ${String(error)}`)
           continue
         }
-        if (!rec || rec.resolution === 'active' || rec.resolution === 'inspect') continue
-        const ticketId = store.workflows.ticketIdOfAssignment(rec.assignmentId)
+        if (!rec || !rec.cleanupPending || rec.resolution === 'active' || rec.resolution === 'inspect') continue
         const ticketDir = ticketId ? store.tickets.get(ticketId)?.execution?.directory ?? '' : ''
         await this.cleanupBatchRecord(rec, ticketDir)
       }
@@ -1347,7 +1394,10 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
          OR (phase IN ('queued','executing','input','review') AND deadline IS NOT NULL AND deadline <= ?)
       LIMIT 1
     `).get(now)
-    return row !== undefined || this.host.store.workflows.hasPendingCleanup()
+    return row !== undefined || this.host.store.workflows.hasPendingCleanup() || this.host.store.db.prepare(`
+      SELECT 1 FROM effect e LEFT JOIN workflow_runs r ON r.assignment_id = e.key
+      WHERE e.kind = 'workflow' AND (r.phase IN ('blocked','failed','limited','expired') OR r.assignment_id IS NULL)
+      LIMIT 1`).get() !== undefined
   }
 
   private buildInitialBatch(assignmentId: string, plan: Run['plan'], batchTurns: readonly Turn[]): BatchRecord {
@@ -1459,6 +1509,54 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     return record
   }
 
+  private readRun(ticketId: string, assignmentId: string): Run | undefined {
+    const run = this.host.store.workflows.get(assignmentId)
+    if (run && run.ticketId !== ticketId) throw new WorkflowCorruptError(`Workflow run ${assignmentId}: ticket binding does not match ${ticketId}`)
+    return run
+  }
+
+  private terminalReportDue(run: Run, ticket: Ticket): boolean {
+    const latest = latestAssignment(ticket)
+    return (run.phase === 'blocked' || run.phase === 'failed' || run.phase === 'limited' || run.phase === 'expired')
+      && liveTicket(ticket) && latest?.id === run.assignmentId && latest.state !== 'ended' && !waitsForPerson(ticket)
+  }
+
+  private checkAuthorization(ticketId: string, assignmentId: string): boolean {
+    try { this.host.authorize(ticketId); return true }
+    catch (error) {
+      if (this.handleAuthorizationFailure(ticketId, assignmentId, error)) return false
+      throw error
+    }
+  }
+
+  private handleAuthorizationFailure(ticketId: string, assignmentId: string, error: unknown): boolean {
+    if (error instanceof WorkflowCorruptError) {
+      this.isolateCorrupt(ticketId, assignmentId, error)
+      return true
+    }
+    if (!(error instanceof WorkflowLibraryError)) return false
+    const { store } = this.host
+    try {
+      const batch = store.workflows.activeBatch(assignmentId)
+      // Pin the refusal across reapproval or restart, but let an in-flight ref CAS finish.
+      if (batch?.checkpoint.git.kind === 'publishing' && this.publishers.has(assignmentId)) {
+        store.atomic(() => {
+          const run = this.readRun(ticketId, assignmentId)
+          if (run && isLivePhase(run.phase) && run.error === null) {
+            store.workflows.save({ ...run, error: error.message }, run.revision)
+          }
+        })
+        return true
+      }
+      this.terminateRun(ticketId, assignmentId, 'blocked', batch?.checkpoint.git.kind === 'publishing' ? 'inspect' : 'discarded',
+        error.message, batch?.checkpoint.dropRound ?? undefined)
+    } catch (cause) {
+      if (!(cause instanceof WorkflowCorruptError)) throw cause
+      this.isolateCorrupt(ticketId, assignmentId, cause)
+    }
+    return true
+  }
+
   private async drive(ticketId: string, assignmentId: string): Promise<void> {
     if (this.host.closing()) return
     const { store } = this.host
@@ -1468,9 +1566,9 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
     let run: Run | undefined
     try {
-      run = store.workflows.get(assignmentId)
+      run = this.readRun(ticketId, assignmentId)
       if (!run && store.workflows.isBound(ticketId)) {
-        store.workflows.plan(ticketId)
+        if (!store.workflows.plan(ticketId)) throw new WorkflowCorruptError(`Workflow ticket ${ticketId}: missing plan binding`)
       }
     } catch (error) {
       if (error instanceof WorkflowCorruptError) {
@@ -1487,22 +1585,16 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     }
 
     // Terminal blocked/failed/limited/expired runs do not re-run on ordinary follow-ups; refresh report if human input lifted waitsForPerson.
-    if (
-      (run.phase === 'blocked' || run.phase === 'failed' || run.phase === 'limited' || run.phase === 'expired')
-      && runningAssignment(ticket)?.id === assignmentId
-      && !waitsForPerson(ticket)
-    ) {
+    if (this.terminalReportDue(run, ticket)) {
       const state = run.phase === 'failed' ? 'failed' as const : 'blocked' as const
       const summary = run.error ?? `Workflow ${run.phase}; explicit retry is required.`
       store.atomic(() => {
         const fresh = store.tickets.get(ticketId)
-        if (fresh && liveTicket(fresh) && runningAssignment(fresh)?.id === assignmentId && !waitsForPerson(fresh)) {
-          this.host.engine.report(ticketId, { state, summary })
-        }
+        if (fresh && this.terminalReportDue(run!, fresh)) this.host.engine.report(ticketId, { state, summary })
       })
       return
     }
-    if (!isLivePhase(run.phase)) return
+    if (!isLivePhase(run.phase) || !this.checkAuthorization(ticketId, assignmentId)) return
 
     this.armDeadline(ticketId, assignmentId, run.deadline)
 
@@ -1512,7 +1604,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       batch = store.atomic(() => {
         const t = store.tickets.get(ticketId)
         const a = t && latestAssignment(t)
-        const r = store.workflows.get(assignmentId)
+        const r = this.readRun(ticketId, assignmentId)
         if (!t || !liveTicket(t) || a?.id !== assignmentId || a.state === 'ended' || !r || !isLivePhase(r.phase)) return undefined
         if (a.state === 'pending') {
           this.host.engine.assignmentStarted(ticketId, assignmentId)
@@ -1543,7 +1635,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         store.atomic(() => {
           const t = store.tickets.get(ticketId)
           const a = t && latestAssignment(t)
-          const r = store.workflows.get(assignmentId)
+          const r = this.readRun(ticketId, assignmentId)
           const b = store.workflows.activeBatch(assignmentId)
           const att = store.workflows.attempt(assignmentId, dropTurn.round)
           if (!t || !liveTicket(t) || a?.id !== assignmentId || !r || !isLivePhase(r.phase) || !b || b.id !== batch!.id || !att) return
@@ -1594,7 +1686,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const hasStarting = b.checkpoint.turns.some(t => t.phase === 'starting')
         const waitingForFirstSetup = hasStarting && (b.checkpoint.git.kind === 'needs_base' || !workspaceExists)
         if (waitingForFirstSetup) return
-        if (this.hasPendingBatchLaunch(assignmentId, b)) return
+        if (this.hasPendingBatchLaunch(assignmentId, b) || !this.checkAuthorization(ticketId, assignmentId)) return
         this.enqueueNextQueuedSibling(ticketId, assignmentId, b)
       })
     }
@@ -1603,7 +1695,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     store.atomic(() => {
       const t = store.tickets.get(ticketId)
       const a = t && latestAssignment(t)
-      const r = store.workflows.get(assignmentId)
+      const r = this.readRun(ticketId, assignmentId)
       const b = store.workflows.activeBatch(assignmentId)
       if (!t || !liveTicket(t) || a?.id !== assignmentId || a.state === 'ended' || !r || !isLivePhase(r.phase) || !b || b.id !== batch!.id) return
       if (b.checkpoint.dropRound !== null) return
@@ -1612,7 +1704,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       )
       if (hasMachineWork) return
       const pendingHuman = b.checkpoint.turns.find(tc => tc.phase === 'input' || tc.phase === 'review')
-      if (!pendingHuman) return
+      if (!pendingHuman || !this.checkAuthorization(ticketId, assignmentId)) return
       this.announceWaitingTurnInTx(t, a, r, pendingHuman)
     })
   }
@@ -1695,7 +1787,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     let run: Run | undefined
     let batch: BatchRecord | undefined
     try {
-      run = store.workflows.get(assignmentId)
+      run = this.readRun(ticketId, assignmentId)
       batch = run && isLivePhase(run.phase) ? store.workflows.activeBatch(assignmentId) : undefined
     } catch (error) {
       if (error instanceof WorkflowCorruptError) {
@@ -1709,6 +1801,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     if (batch.checkpoint.dropRound !== null) return undefined
     const turnIdx = batch.checkpoint.turns.findIndex(item => item.step === turn.step && item.round === turn.round)
     if (turnIdx < 0 || batch.checkpoint.turns[turnIdx]!.phase !== 'queued') return undefined
+    if (!this.checkAuthorization(ticketId, assignmentId)) return undefined
     return { ticket, run, batch, turnIdx }
   }
 
@@ -1861,6 +1954,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       this.host.effects.kick()
     }
 
+    if (!this.checkAuthorization(ticketId, assignmentId)) return
+
     // 2. Audit isolated Git lane snapshot (if managed writable turn).
     const node = run.plan.definition.nodes.get(turn.step)!
     const managedWritable = batchUsesGit(run.plan, run.state.batch) && isWritableModelTurn(run.plan, turn.step)
@@ -1908,6 +2003,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         // If a sibling triggered a drop while we were settling, discard our result unless we ARE the drop turn.
         if (freshBatch.checkpoint.dropRound !== null && freshBatch.checkpoint.dropRound !== turn.round) return
 
+        if (!this.checkAuthorization(ticketId, assignmentId)) return
         shouldRemoveWorktree = managedWritable && audit !== null
 
         if (node.step.mode === 'review') {
@@ -2017,6 +2113,9 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       }
     }
     const work = this.trackWriter(assignmentId, () => this.runBatchPublication(ticketId, assignmentId, batchId))
+      .catch((error: unknown) => {
+        if (!this.handleAuthorizationFailure(ticketId, assignmentId, error)) throw error
+      })
       .finally(() => {
         if (this.publishers.get(assignmentId) === work) this.publishers.delete(assignmentId)
         if (this.ticketPublishers.get(ticketId) === work) this.ticketPublishers.delete(ticketId)
@@ -2047,7 +2146,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       if (error instanceof WorkflowCorruptError) { this.isolateCorrupt(ticketId, assignmentId, error); return }
       throw error
     }
-    if (!snap) return
+    if (!snap || !this.checkAuthorization(ticketId, assignmentId)) return
 
     const lastReport = this.reconstructLastReport(snap.run, snap.batch)
     if (!lastReport) {
@@ -2110,7 +2209,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         // Net diff is empty -> settle without touching ticket checkout.
         store.atomic(() => {
           const cur = loadFresh()
-          if (!cur) return
+          if (!cur || !this.checkAuthorization(ticketId, assignmentId)) return
           this.commitSettledBatchInTx(cur.ticket, cur.run, cur.batch, lastReport, undefined)
         })
         return
@@ -2119,7 +2218,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
       const savedPrepared = store.atomic(() => {
         const cur = loadFresh()
-        if (!cur) return false
+        if (!cur || !this.checkAuthorization(ticketId, assignmentId)) return false
         if (cur.run.deadline !== null && this.now() >= cur.run.deadline) return false
         if (cur.batch.checkpoint.git.kind !== 'open') return false
         if (preview.state.status.kind === 'done' && this.hasUnhandledHuman(cur.ticket)) {
@@ -2162,11 +2261,15 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
       const obs = await this.lanes.observe(laneBatch, targetOid, AbortSignal.timeout(CLEANUP_TIMEOUT_MS))
       if (obs.kind === 'target') {
-        // Already published cleanly -> only commit final SQLite transaction!
-        store.atomic(() => {
+        // Already published cleanly: record it in SQLite, and never re-publish.
+        const blocked = store.atomic(() => {
           const cur = loadFresh()
-          if (cur) this.commitSettledBatchInTx(cur.ticket, cur.run, cur.batch, lastReport, targetOid)
+          if (!cur) return
+          const closed = this.closeUnauthorizedPublication(cur.ticket, cur.run, cur.batch, targetOid!)
+          if (!closed) this.commitSettledBatchInTx(cur.ticket, cur.run, cur.batch, lastReport, targetOid)
+          return closed
         })
+        if (blocked) await this.cleanupBatchRecord(blocked, snap.ticket.execution?.directory ?? '')
         return
       }
       if (obs.kind !== 'base') {
@@ -2180,7 +2283,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       // CAS `prepared -> publishing`.
       const enteredPublishing = store.atomic(() => {
         const cur = loadFresh()
-        if (!cur || cur.batch.checkpoint.git.kind !== 'prepared') return false
+        if (!cur || cur.batch.checkpoint.git.kind !== 'prepared' || !this.checkAuthorization(ticketId, assignmentId)) return false
         if (cur.run.deadline !== null && this.now() >= cur.run.deadline) return false
         if (preview.state.status.kind === 'done' && this.hasUnhandledHuman(cur.ticket)) {
           this.blockUnhandledHumanBeforePublishInTx(cur.ticket, cur.run, cur.batch)
@@ -2251,7 +2354,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           store.afterCommit(() => { this.releaseRun(assignmentId, reason) })
           return
         }
-        this.commitSettledBatchInTx(t, r, b, lastReport, targetOid)
+        closedForCleanup = this.closeUnauthorizedPublication(t, r, b, targetOid)
+        if (!closedForCleanup) this.commitSettledBatchInTx(t, r, b, lastReport, targetOid)
       })
       if (closedForCleanup) {
         await this.cleanupBatchRecord(closedForCleanup, ticketDir)
@@ -2259,10 +2363,13 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       return
     }
 
+    const current = this.readRun(ticketId, assignmentId)
+    if (!current || !isLivePhase(current.phase)) return
+    const refusal = this.publicationRefusal(current)
     if (finalObs.kind === 'base') {
       // Ticket checkout was NOT modified at all.
-      const reason = publishError instanceof Error ? publishError.message : 'Git publish did not advance ticket HEAD'
-      if (publishError instanceof LaneError && publishError.kind === 'git') {
+      const reason = refusal ?? (publishError instanceof Error ? publishError.message : 'Git publish did not advance ticket HEAD')
+      if (!refusal && publishError instanceof LaneError && publishError.kind === 'git') {
         this.failRun(ticketId, assignmentId, reason)
       } else {
         this.blockRun(ticketId, assignmentId, reason)
@@ -2274,7 +2381,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     const detail = finalObs.kind === 'staged_target'
       ? `Git publish interrupted after staging target ${targetOid} before ref update (${publishError instanceof Error ? publishError.message : 'unknown error'}); inspect workspace before retrying.`
       : `Git publish left ticket workspace diverged (expected ${laneBatch.origin.base} or ${targetOid}): ${finalObs.detail}${finalObs.paths.length ? ` [${finalObs.paths.map(p => JSON.stringify(p)).join(', ')}]` : ''}`
-    this.blockRunForInspect(ticketId, assignmentId, detail)
+    this.blockRunForInspect(ticketId, assignmentId, refusal ? `${refusal}; ${detail}` : detail)
   }
 
   /** Reconstruct the single ready-but-not-yet-received report for a fully ready batch. */
@@ -2486,7 +2593,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (this.host.paused()) throw new Later('Processing is paused')
         const ticket = store.tickets.get(ticketId)
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
-        const run = store.workflows.get(assignmentId)
+        const run = this.readRun(ticketId, assignmentId)
         const batch = run && isLivePhase(run.phase) ? store.workflows.activeBatch(assignmentId) : undefined
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || assignment.id !== assignmentId || !run || !batch || batch.id !== batchId || inputId === undefined) return
@@ -2495,6 +2602,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           await this.expireRun(ticketId, assignmentId)
           return
         }
+
+        if (!this.checkAuthorization(ticketId, assignmentId)) return
 
         // Choose recipient: pinned `delivery.round` if same `inputId` already started, else first executing unsubmitted turn in declaration order.
         let targetTurn: TurnCheckpoint | undefined
@@ -2512,7 +2621,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         // Pin `delivery` recipient so a post-accept flush failure reconciles on the exact same session and never double-delivers to a sibling.
         if (!batch.checkpoint.delivery || batch.checkpoint.delivery.inputId !== inputId || batch.checkpoint.delivery.round !== targetTurn.round) {
           store.atomic(() => {
-            const r = store.workflows.get(assignmentId)
+            const r = this.readRun(ticketId, assignmentId)
             const b = store.workflows.activeBatch(assignmentId)
             if (!r || !isLivePhase(r.phase) || !b || b.id !== batchId || b.checkpoint.dropRound !== null) return
             store.workflows.saveBatch({
@@ -2538,6 +2647,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           ? (await this.lanes.create({ assignmentId, firstRound: batch.firstRound, id: batch.id, origin: batch.checkpoint.git.origin }, { step: targetTurn.step, round: targetTurn.round }, signal))
           : (ticket.execution?.directory ?? '')
 
+        if (!this.checkAuthorization(ticketId, assignmentId)) return
         let accepted = false
         try {
           if (!this.host.context.agents.get(binding.sessionId as SessionId)) {
@@ -2556,13 +2666,14 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
               signal.throwIfAborted()
               const current = store.tickets.get(ticketId)
               const active = current && liveTicket(current) ? runningAssignment(current) : undefined
-              const r = store.workflows.get(assignmentId)
+              const r = this.readRun(ticketId, assignmentId)
               const b = r ? store.workflows.activeBatch(assignmentId) : undefined
               const tc = b?.checkpoint.turns.find(t => t.round === targetTurn!.round)
               const att = r ? store.workflows.attempt(assignmentId, targetTurn!.round) : undefined
               if (!current || active?.id !== assignmentId || !r || !b || b.id !== batchId || b.checkpoint.dropRound !== null || tc?.phase !== 'executing' || att?.output !== null) {
                 throw new Error('Workflow step is no longer accepting inputs')
               }
+              this.host.authorize(ticketId)
               if (this.stopping.has(ticketId)) throw new Later('Workflow session cleanup is in progress')
             }
             authorize()
@@ -2594,8 +2705,9 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           }
           if (this.host.closing() || error instanceof Later) throw error
           if (signal.aborted) return
+          if (this.handleAuthorizationFailure(ticketId, assignmentId, error)) return
           const current = store.tickets.get(ticketId)
-          const r = store.workflows.get(assignmentId)
+          const r = this.readRun(ticketId, assignmentId)
           const b = r ? store.workflows.activeBatch(assignmentId) : undefined
           const tc = b?.checkpoint.turns.find(t => t.round === targetTurn!.round)
           const att = r ? store.workflows.attempt(assignmentId, targetTurn!.round) : undefined
@@ -2628,12 +2740,40 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           }
         }
       }
+    } catch (error) {
+      if (!this.handleAuthorizationFailure(ticketId, assignmentId, error)) throw error
     } finally {
       if (wokenKey) {
         this.host.slots.free(wokenKey)
         this.host.effects.kick()
       }
     }
+  }
+
+  private publicationRefusal(run: Run): string | null {
+    if (run.error !== null) return run.error
+    try { this.host.authorize(run.ticketId); return null }
+    catch (error) {
+      if (error instanceof WorkflowLibraryError) return error.message
+      throw error
+    }
+  }
+
+  /** Preserve an already published commit, but never advance the router after authorization was lost. */
+  private closeUnauthorizedPublication(ticket: Ticket, run: Run, batch: BatchRecord, target: string): BatchRecord | undefined {
+    const refusal = this.publicationRefusal(run)
+    if (!refusal) return
+    const { store } = this.host
+    const reason = `${refusal}; commit ${target} was already published to ticket checkout.`
+    const closed: BatchRecord = { ...batch, resolution: 'applied' }
+    store.workflows.saveBatch(closed, 'active')
+    store.workflows.save({ ...run, phase: 'blocked', error: reason }, run.revision)
+    this.host.effects.cancel('workflow', run.assignmentId)
+    this.cancelAssignmentLaunches(run.assignmentId)
+    const updated = this.host.engine.report(ticket.id, { state: 'blocked', summary: reason, question: null })
+    this.host.sessions.relay(`wf:${run.assignmentId}:${batch.firstRound}:blocked-published`, resultRelay(updated, 'blocked', reason).text)
+    store.afterCommit(() => { this.releaseRun(run.assignmentId, reason) })
+    return closed
   }
 
   private async reconcilePublishingOnResume(ticket: Ticket, run: Run, batch: BatchRecord, expired: boolean): Promise<void> {
@@ -2674,12 +2814,20 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const r = store.workflows.get(run.assignmentId)
         const b = store.workflows.activeBatch(run.assignmentId)
         if (!t || !r || !b || b.id !== batch.id) return
-        this.commitSettledBatchInTx(t, r, b, lastReport, target)
+        if (!this.closeUnauthorizedPublication(t, r, b, target)) this.commitSettledBatchInTx(t, r, b, lastReport, target)
         closedForCleanup = store.workflows.batch(run.assignmentId, b.firstRound)
       })
       if (closedForCleanup && closedForCleanup.cleanupPending && closedForCleanup.resolution !== 'active') {
         await this.cleanupBatchRecord(closedForCleanup, ticket.execution?.directory ?? '')
       }
+      return
+    }
+
+    // No commit was published. Do not replay ref CAS (including a staged target) after revocation.
+    const refusal = this.publicationRefusal(run)
+    if (refusal) {
+      const resolution = obs.kind === 'base' ? 'discarded' : 'inspect'
+      this.terminateRun(ticket.id, run.assignmentId, 'blocked', resolution, refusal)
       return
     }
 
@@ -2942,7 +3090,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const ticket = store.tickets.get(ticketId)
         const latest = ticket && latestAssignment(ticket)
         const run = store.workflows.get(assignmentId)
-        if (!ticket || !liveTicket(ticket) || latest?.id !== assignmentId || !run || !isLivePhase(run.phase)) return
+        if (!ticket || !liveTicket(ticket) || latest?.id !== assignmentId || latest.state === 'ended'
+          || !run || run.ticketId !== ticketId || !isLivePhase(run.phase)) return
         const activeBatch = store.workflows.activeBatch(assignmentId)
         // A cancelling/failing sibling must never overwrite an already-frozen dropped batch.
         if (activeBatch && activeBatch.checkpoint.dropRound !== null && sourceRound !== activeBatch.checkpoint.dropRound) {
@@ -2995,25 +3144,24 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private isolateCorrupt(ticketId: string, assignmentId: string, error: WorkflowCorruptError): void {
     const summary = `Workflow state corrupted (${assignmentId}): ${error.message}`
     this.options.health?.set({ state: 'error', detail: `ticket=${ticketId} assignment=${assignmentId}: ${error.name}`, at: new Date(this.now()).toISOString() })
-    try {
-      this.host.store.atomic(() => {
-        this.host.store.workflows.markCorrupt(assignmentId, error.message)
-        this.host.effects.cancel('workflow', assignmentId)
-        this.cancelAssignmentLaunches(assignmentId)
-        const ticket = this.host.store.tickets.get(ticketId)
-        if (ticket && liveTicket(ticket)) {
-          const updated = this.host.engine.report(ticketId, { state: 'failed', summary, question: null })
-          this.host.sessions.relay(`wf:${assignmentId}:corrupt`, resultRelay(updated, 'failed', summary).text)
-        }
-        const sessionIds = this.host.store.workflows.sessions(assignmentId)
-        this.host.store.afterCommit(() => {
-          this.releaseRun(assignmentId, summary)
-          this.trackStop(ticketId, this.cleanupSessions(sessionIds, summary, false))
-        })
+    this.host.store.atomic(() => {
+      const owner = this.host.store.workflows.ticketIdOfAssignment(assignmentId)
+      if (owner !== undefined && owner !== ticketId) return
+      this.host.store.workflows.markCorrupt(assignmentId, error.message)
+      this.host.effects.cancel('workflow', assignmentId)
+      this.cancelAssignmentLaunches(assignmentId)
+      const ticket = this.host.store.tickets.get(ticketId)
+      const latest = ticket && latestAssignment(ticket)
+      if (ticket && liveTicket(ticket) && latest?.id === assignmentId && latest.state !== 'ended') {
+        const updated = this.host.engine.report(ticketId, { state: 'failed', summary, question: null })
+        this.host.sessions.relay(`wf:${assignmentId}:corrupt`, resultRelay(updated, 'failed', summary).text)
+      }
+      const sessionIds = this.host.store.workflows.sessions(assignmentId)
+      this.host.store.afterCommit(() => {
+        this.releaseRun(assignmentId, summary)
+        this.trackStop(ticketId, this.cleanupSessions(sessionIds, summary, false))
       })
-    } catch {
-      // Never propagate corruption from one ticket to other tickets.
-    }
+    })
   }
 
   private async onStepIdle(binding: StepBinding, agent: Agent): Promise<void> {

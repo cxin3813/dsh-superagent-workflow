@@ -2,6 +2,7 @@
  * Typed fake management API server for panel tests. Implements every route in `src/app/api.ts` and records any
  * undeclared query parameter or body mismatch in `server.misuse`, which `usePanelServer` asserts is empty after each test.
  */
+import { randomUUID } from 'node:crypto'
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -12,6 +13,10 @@ import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, Source
   ThreadRow, TicketPageView,
   TicketRow, TicketStage,
   TriggerRow } from '../../src/client/api.ts'
+import { WorkflowLibraryError } from '../../src/executor/workflow/approval.ts'
+import { Decision, isLivePhase, type WorkflowView } from '../../src/executor/workflow/contracts.ts'
+import { ApproveWorkflow, BindWorkflow, CreateWorkflow, DraftSchema, RevokeWorkflow, SaveWorkflow, WorkflowKey, WorkflowLock, WorkflowQuery,
+  validateWorkflow, workflowIssues, type Checked, type Detail, type Draft, type VersionInfo } from '../../src/app/workflow-library.ts'
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
@@ -84,16 +89,22 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
   admissionContextTimeoutMs: 15000 }
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
+interface PanelRequest { path: string; method: string; body?: unknown }
 export interface PanelServer {
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
+  workflowDetails: Record<string, Detail>
+  workflowViews: Record<string, WorkflowView>
+  workflowDrafts: Record<string, Record<number, Draft>>
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
-  requests: { path: string; method: string; body?: unknown }[]
+  requests: PanelRequest[]
+  /** Delay a workflow response, or return a test-specific response without replacing shared fetch. */
+  respondToWorkflow?: (request: PanelRequest) => Promise<{ status: number; body: unknown } | undefined>
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
   queued: Set<string>
@@ -247,6 +258,7 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
+    workflowDetails: {}, workflowViews: {}, workflowDrafts: {},
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -290,6 +302,52 @@ const ticketOf = (id: string) =>
   [...server.tickets.open, ...server.person, ...server.tickets.ended].find(ticket => ticket.id === id) ?? server.ticketDetails[id]
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
+function fixtureWorkflow<T>(run: () => T): T | Refusal {
+  try { return run() }
+  catch (error) {
+    if (error instanceof Refusal) return error
+    if (error instanceof WorkflowLibraryError) return refuse(error.status, error.message, { code: error.code, issues: error.issues })
+    if (error instanceof z.ZodError) return refuse(400, 'Invalid workflow request', { code: 'invalidRequest', issues: workflowIssues(error) })
+    throw error
+  }
+}
+function workflowDetail(rawKey: string, revision?: number): Detail {
+  const key = WorkflowKey.parse(rawKey)
+  const detail = server.workflowDetails[key]
+  if (!detail) throw refuse(404, 'Workflow not found', { code: 'workflowNotFound' })
+  if (revision !== undefined && detail.workflow.revision !== revision) {
+    throw refuse(409, 'Workflow revision conflict', { code: 'revisionConflict', currentRevision: detail.workflow.revision })
+  }
+  return detail
+}
+function workflowSelection(detail: Detail, version = detail.workflow.version): Detail {
+  const selected = detail.versions.find(item => item.version === version)
+  if (!selected) throw refuse(404, 'Version not found', { code: 'workflowNotFound' })
+  const draft = version === detail.selected.version ? detail.draft : server.workflowDrafts[detail.workflow.key]?.[version]
+  if (!draft) throw refuse(409, 'Stored draft is missing', { code: 'corruptSnapshot' })
+  return { ...detail, selected, draft, issues: version === detail.selected.version ? detail.issues : [] }
+}
+const pendingVersion = ({ name, sha256, specSha256 }: Checked, version: number): VersionInfo =>
+  ({ name, sha256, specSha256, version, status: 'pending', approvedAt: null, revokedAt: null })
+function workflowApproval(key: string, request: Body<'POST workflows/:key/approve'> | Body<'POST workflows/:key/revoke'>, approve: boolean): Detail {
+  const detail = workflowDetail(key, request.revision)
+  const { selected } = workflowSelection(detail, request.version)
+  if (approve) {
+    if (!('sha256' in request) || request.sha256 !== selected.sha256 || request.specSha256 !== selected.specSha256 || selected.status === 'drifted') {
+      throw refuse(409, 'Workflow hashes do not match', { code: 'hashMismatch' })
+    }
+    if (selected.status === 'invalid') throw refuse(409, 'Stored version is invalid', { code: 'corruptSnapshot' })
+    if (selected.status === 'approved') throw refuse(409, 'Version already approved', { code: 'approvalConflict' })
+  } else if (!selected.approvedAt || selected.revokedAt) throw refuse(409, 'No approval to revoke', { code: 'approvalConflict' })
+  const at = new Date().toISOString()
+  const changed: VersionInfo = approve ? { ...selected, status: 'approved', approvedAt: at, revokedAt: null }
+    : { ...selected, status: selected.status === 'approved' ? 'revoked' : selected.status, revokedAt: at }
+  const workflow = { ...detail.workflow, ...(detail.workflow.version === changed.version ? changed : {}), revision: request.revision + 1 }
+  server.workflowDetails[key] = { ...detail, workflow, selected: detail.selected.version === changed.version ? changed : detail.selected,
+    versions: detail.versions.map(item => item.version === changed.version ? changed : item) }
+  return workflowSelection(server.workflowDetails[key], changed.version)
+}
+
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
@@ -324,11 +382,91 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     ({ items: query.kind === 'ignore' ? [] : [acceptDecision()], next_offset: null }) },
   'POST decisions/:id/dismiss': { answer: ({ params }) => params.id === 'u1' ? { dismissed: true } : refuse(404,
     'Unavailable Eval not found') },
+  'GET workflows': { answer: () => ({ items: Object.values(server.workflowDetails).map(detail => detail.workflow)
+    .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : a.key.localeCompare(b.key)) }) },
+  'GET workflows/:key': { query: ['version'], answer: ({ params, query }) =>
+    fixtureWorkflow(() => workflowSelection(workflowDetail(params.key), WorkflowQuery.parse(query).version)) },
+  'POST workflows/validate': { body: true, answer: ({ body }) => fixtureWorkflow(() => validateWorkflow(DraftSchema.parse(body))) },
+  'POST workflows': { body: true, answer: ({ body }) => fixtureWorkflow(() => {
+    const { id, ...draft } = CreateWorkflow.parse(body)
+    if (Object.values(server.workflowDetails).some(detail => detail.workflow.id === id)) throw refuse(409, 'Duplicate workflow id', { code: 'duplicateId' })
+    const selected = pendingVersion(validateWorkflow(draft), 1)
+    const key = randomUUID()
+    return server.workflowDetails[key] = { selected, draft, workflow: { ...selected, key, id, revision: 1, source: null, origin: 'panel' },
+      versions: [selected], issues: [] }
+  }) },
+  'PUT workflows/:key': { body: true, answer: ({ params, body }) => fixtureWorkflow(() => {
+    const { revision, ...draft } = SaveWorkflow.parse(body)
+    const detail = workflowDetail(params.key, revision)
+    const checked = validateWorkflow(draft)
+    const head = detail.workflow
+    if (head.sha256 === checked.sha256 && head.specSha256 === checked.specSha256 && head.status !== 'invalid' && head.status !== 'drifted') return workflowSelection(detail)
+    const old = workflowSelection(detail)
+    ;(server.workflowDrafts[params.key] ??= {})[head.version] = old.draft
+    const selected = pendingVersion(checked, head.version + 1)
+    return server.workflowDetails[params.key] = { workflow: { ...head, ...selected, revision: revision + 1 }, selected, draft,
+      versions: [selected, ...detail.versions], issues: [] }
+  }) },
+  'POST workflows/:key/approve': { body: true, answer: ({ params, body }) =>
+    fixtureWorkflow(() => workflowApproval(params.key, ApproveWorkflow.parse(body), true)) },
+  'POST workflows/:key/revoke': { body: true, answer: ({ params, body }) =>
+    fixtureWorkflow(() => workflowApproval(params.key, RevokeWorkflow.parse(body), false)) },
+  'PUT workflows/:key/source': { body: true, answer: ({ params, body }) => fixtureWorkflow(() => {
+    const { revision, source } = BindWorkflow.parse(body)
+    const detail = workflowDetail(params.key, revision)
+    if (source === detail.workflow.source) return workflowSelection(detail)
+    if (source !== null) {
+      if (!sourceStatuses().some(row => row.id === source)) throw refuse(404, 'Source not found', { code: 'sourceNotFound' })
+      if (Object.values(server.workflowDetails).some(row => row.workflow.source === source)) throw refuse(409, 'Source already bound', { code: 'sourceInUse' })
+      const status = detail.workflow.status
+      if (status !== 'approved') throw refuse(409, 'Workflow cannot be bound', {
+        code: status === 'drifted' ? 'hashMismatch' : status === 'invalid' ? 'corruptSnapshot' : 'notApproved',
+      })
+    }
+    const next = { ...detail, workflow: { ...detail.workflow, source, revision: revision + 1 } }
+    server.workflowDetails[params.key] = next
+    return workflowSelection(next)
+  }) },
+  'DELETE workflows/:key': { body: true, answer: ({ params, body }) => fixtureWorkflow(() => {
+    const detail = workflowDetail(params.key, WorkflowLock.parse(body).revision)
+    if (detail.workflow.source !== null || Object.entries(server.workflowViews).some(([id, view]) =>
+      view.workflow_id === detail.workflow.id && ticketOf(id)?.state === 'open')) {
+      throw refuse(409, 'Workflow is in use', { code: 'workflowInUse' })
+    }
+    delete server.workflowDetails[params.key]
+    delete server.workflowDrafts[params.key]
+    return { deleted: true as const }
+  }) },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
-  'GET tickets/:id/workflow': { answer: () => refuse(404, 'Workflow ticket not found') },
-  'POST tickets/:id/workflow': { body: true, answer: () => refuse(404, 'Workflow ticket not found') },
+  'GET tickets/:id/workflow': { answer: ({ params }) => server.workflowViews[params.id] ?? refuse(404, 'Workflow ticket not found') },
+  'POST tickets/:id/workflow': { body: true, answer: ({ params, body }) => {
+    const view = server.workflowViews[params.id]
+    if (!view) return refuse(404, 'Workflow ticket not found')
+    const parsed = Decision.safeParse(body)
+    if (!parsed.success) return refuse(400, 'Invalid workflow decision', { issues: workflowIssues(parsed.error) })
+    const decision = parsed.data
+    const turn = view.batch.find(turn => turn.step === decision.step && turn.round === decision.round)
+    if (!isLivePhase(view.phase) || view.revision !== decision.revision || view.assignment_id !== decision.assignment_id
+      || turn?.phase !== (decision.action === 'input' ? 'input' : 'review')) return refuse(409, 'Workflow step changed')
+    if (decision.action === 'input' && ((turn.required && !decision.value.trim())
+      || (turn.choices.length > 0 && decision.value && !turn.choices.includes(decision.value))
+      || (turn.outcomes.length ? !turn.outcomes.includes(decision.outcome ?? '') : decision.outcome !== undefined))) {
+      return refuse(400, 'Invalid workflow input')
+    }
+    if (decision.action === 'send_back' && !turn.back.includes(decision.outcome)) return refuse(400, 'Invalid send-back outcome')
+    const batch = view.batch.map(row => row === turn ? { ...row, phase: 'ready' as const } : row)
+    const picked = batch.find(row => row.phase === 'input' || row.phase === 'review') ?? batch.find(row => row.phase !== 'ready') ?? batch[0]
+    let current: WorkflowView['current'] = null
+    if (picked) {
+      const { phase: _phase, ...turn } = picked
+      current = turn
+    }
+    const phase = batch.every(row => row.phase === 'ready') ? 'submitted' : view.phase
+    server.workflowViews[params.id] = { ...view, revision: view.revision + 1, batch, current, phase }
+    return { accepted: true }
+  } },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
     if (!ticket) return refuse(404, 'Ticket not found')
@@ -441,9 +579,14 @@ export function usePanelServer(cleanup: () => void) {
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
-      server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      const request = { path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } }
+      server.requests.push(request)
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
+      if (/^(workflows(?:\/|$)|tickets\/[^/]+\/workflow$)/.test(path)) {
+        const override = await server.respondToWorkflow?.(request)
+        if (override) return new Reply(override.body, override.status)
+      }
       const answer = await run(route.key, route.params, address.searchParams, body)
       return answer instanceof Refusal ? new Reply(answer.body, answer.status) : new Reply(answer, 200)
     }))

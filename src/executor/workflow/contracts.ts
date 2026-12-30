@@ -19,12 +19,12 @@ const n = z.int().positive()
 
 export const IdentitySchema = z.strictObject({ agent: z.literal('dsh'), route: RoleModelSchema })
 export const CandidateSchema = IdentitySchema.extend({ hints: z.array(token) })
-const base = {
-  id: token,
-  source: token,
+export const WorkflowId = token
+export const WorkflowExecution = {
   cap: z.enum(['read-only', 'accept-edits']),
   candidates: z.array(CandidateSchema).min(1),
 }
+const base = { id: WorkflowId, source: token, ...WorkflowExecution }
 
 export const Catalog = z.array(z.strictObject({ ...base, yaml: text }))
 export const Snapshot = z.strictObject({ ...base, definition: WorkflowSchema })
@@ -255,18 +255,17 @@ export function effectiveAttemptOutcome(step: Step, attempt: Attempt | undefined
   return attempt.output?.outcome
 }
 
-/** Verify that a compiled workflow plan uses only supported Phase 3 capabilities. */
-export function validatePlanCapabilities(plan: Plan, label?: string): void {
-  const prefix = label ? `${label}: ` : `workflow "${plan.id}": `
-  for (const [stepId, node] of plan.definition.nodes) {
-    const { step } = node
-    if (step.mode === 'collab') {
-      throw new Error(`${prefix}steps.${stepId}.mode "collab" is not supported`)
-    }
-    if (step.input?.allow_attachments === true) {
-      throw new Error(`${prefix}steps.${stepId}.input.allow_attachments is not supported`)
-    }
+export function capabilityIssue(definition: Graph): string | undefined {
+  for (const [stepId, { step }] of definition.nodes) {
+    if (step.mode === 'collab') return `steps.${stepId}.mode`
+    if (step.input?.allow_attachments === true) return `steps.${stepId}.input.allow_attachments`
   }
+}
+
+/** Verify that a compiled workflow plan uses only supported executor capabilities. */
+export function validatePlanCapabilities(plan: Plan, label = `workflow "${plan.id}"`): void {
+  const path = capabilityIssue(plan.definition)
+  if (path) throw new Error(`${label}: ${path} is not supported`)
 }
 
 /** Serialize a compiled `Plan` using its raw `Definition` (never stringifying the compiled `Graph`). */
@@ -296,14 +295,14 @@ export function deserializePlan(raw: unknown): Plan {
   return plan
 }
 
-/** Load and validate `<stateDir>/workflows.json`; returns an empty map when the file does not exist. */
-export function loadWorkflowCatalog(stateDir: string): ReadonlyMap<string, Plan> {
+/** Read the optional legacy catalog with original YAML and unique workflow/source ids. */
+export function readWorkflowCatalog(stateDir: string): z.infer<typeof Catalog> | undefined {
   const path = join(stateDir, 'workflows.json')
   let rawText: string
   try {
     rawText = readFileSync(path, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw new Error(`Failed to read ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
   let parsedJson: unknown
@@ -323,7 +322,7 @@ export function loadWorkflowCatalog(stateDir: string): ReadonlyMap<string, Plan>
     throw error
   }
 
-  const bySource = new Map<string, Plan>()
+  const seenSources = new Set<string>()
   const seenIds = new Set<string>()
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!
@@ -332,9 +331,19 @@ export function loadWorkflowCatalog(stateDir: string): ReadonlyMap<string, Plan>
       throw new Error(`${label}: duplicate workflow id "${entry.id}"`)
     }
     seenIds.add(entry.id)
-    if (bySource.has(entry.source)) {
+    if (seenSources.has(entry.source)) {
       throw new Error(`${label}: duplicate source "${entry.source}" (at most one workflow per source)`)
     }
+    seenSources.add(entry.source)
+  }
+  return entries
+}
+
+/** Load and validate `<stateDir>/workflows.json`; returns an empty map when the file does not exist. */
+export function loadWorkflowCatalog(stateDir: string): ReadonlyMap<string, Plan> {
+  const bySource = new Map<string, Plan>()
+  for (const [i, entry] of (readWorkflowCatalog(stateDir) ?? []).entries()) {
+    const label = `workflows.json[${i}] (id="${entry.id}")`
     let plan: Plan
     try {
       plan = compile(entry)
@@ -814,6 +823,7 @@ export interface WorkflowHost {
   gitIdentity(): { login: string; noreply: string }
   paused(): boolean
   closing(): boolean
+  authorize(ticketId: string): void
   prepareDirectory(ticket: Ticket, signal: AbortSignal): Promise<void>
 }
 

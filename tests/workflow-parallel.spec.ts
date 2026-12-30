@@ -9,11 +9,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { WorkflowLibrary, type Summary } from '../src/app/workflow-library.ts'
 import { latestAssignment } from '../src/core/index.ts'
 import { batchRefPrefix, laneDirectory, laneRootDirectory, recoveryRefName, targetRefName } from '../src/executor/workflow/git-lanes.ts'
 import { deferred } from './fixtures/async.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { gitEnv } from './fixtures/git.ts'
+import { approvalOf } from './fixtures/workflow.ts'
 
 const hosts: Host[] = []
 const tempDirs: string[] = []
@@ -201,7 +204,7 @@ describe('R2/R3: Parallel Git lanes, declaration-order commit chain, read-only p
     const fx = makeGitPrepareFixture()
     const h = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'three-way',
         source: 'feishu',
         cap: 'accept-edits',
@@ -369,7 +372,7 @@ steps:
 `
     let prepareCalls = 0
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'ro-par',
         source: 'feishu',
         cap: 'read-only',
@@ -432,7 +435,7 @@ describe('G1/G3/S2/H1: Violations, conflicts, immediate drop, permission narrowi
     const fx = makeGitPrepareFixture()
     const h = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'dual-conflict',
         source: 'feishu',
         cap: 'accept-edits',
@@ -540,7 +543,7 @@ steps:
           'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
         },
       },
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'drop-wf',
         source: 'feishu',
         cap: 'accept-edits',
@@ -589,7 +592,7 @@ steps:
     const h2 = await startRuntime({
       realGit: true,
       parentTools: ['read', 'write', 'edit', 'read_image', 'glob', 'grep'],
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'paths-wf',
         source: 'feishu',
         cap: 'accept-edits',
@@ -633,7 +636,7 @@ steps:
     const deadlineYaml = dropYaml.replace('limits:\n  parallel: 2', 'limits:\n  parallel: 2\n  max_minutes: 1')
     const h3 = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'err-stop-exp',
         source: 'feishu',
         cap: 'accept-edits',
@@ -739,7 +742,7 @@ steps:
 `
     const h = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'mixed-review',
         source: 'feishu',
         cap: 'accept-edits',
@@ -812,7 +815,7 @@ describe('S1: Shared WorkerSlots fairness with maxWorkers=1, cross-ticket interl
     const fx = makeGitPrepareFixture()
     const h = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'three-way-s1',
         source: 'feishu',
         cap: 'accept-edits',
@@ -934,7 +937,7 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
       directory: stateDir,
       keepDirectory: true,
       realGit: true,
-      workflows: wfConfig,
+      approveCatalog: true, workflows: wfConfig,
       seed: store => {
         const s = store.settings()
         store.saveSettings({ ...s, executor: { ...s.executor, maxWorkers: 2, prepare: fx.prepareCmd } })
@@ -1015,7 +1018,7 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
       directory: stateM3,
       keepDirectory: true,
       realGit: true,
-      workflows: wfConfig,
+      approveCatalog: true, workflows: wfConfig,
       seed: store => {
         const s = store.settings()
         store.saveSettings({ ...s, executor: { ...s.executor, maxWorkers: 2, prepare: fxM3.prepareCmd } })
@@ -1058,7 +1061,7 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
     expect(git(fxM3.originRepo, 'rev-parse', recoveryRefName(m3Batch.id, 2))).toBe(auditedOidA)
   }, 45_000)
 
-  it('reconciles ALL 6 publication crash windows via real SQLite snapshots without duplicate merges, joins, or relays (P2)', async () => {
+  it('reconciles 6 Git publication crash windows and preserves ref CAS boundaries on revocation (P2)', async () => {
     const wfConfig = [{
       id: 'dual-p2',
       source: 'feishu',
@@ -1075,14 +1078,14 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
       | 'after-ref-cas-before-sql'
       | 'after-final-sql-before-cleanup'
 
-    const runWindow = async (windowKind: CrashWindow) => {
+    const runWindow = async (windowKind: CrashWindow, revoked?: 'before-resume' | 'in-flight') => {
       const fx = makeGitPrepareFixture()
       const stateDir = tempDir(`wf-p2-${windowKind}-`)
       const h1 = await startRuntime({
         directory: stateDir,
         keepDirectory: true,
         realGit: true,
-        workflows: wfConfig,
+        approveCatalog: true, workflows: wfConfig,
         seed: store => {
           const s = store.settings()
           store.saveSettings({ ...s, executor: { ...s.executor, maxWorkers: 2, prepare: fx.prepareCmd } })
@@ -1145,11 +1148,12 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
           return await origObserve(...args)
         }
       } else if (windowKind === 'at-publishing-before-read-tree') {
-        wfInternal.lanes.publish = async (_batch, target) => {
+        wfInternal.lanes.publish = async (batch, target, signal) => {
           // SQLite is now `publishing`, Git checkout is still at `B`!
           expectedTarget = target
           capturedSnap = snapshotLiveDb(h1, windowKind)
           await freeze.promise
+          if (revoked === 'in-flight') await origPublish(batch, target, signal)
         }
       } else if (windowKind === 'at-publishing-after-read-tree') {
         wfInternal.lanes.publish = async (_batch, target) => {
@@ -1188,6 +1192,24 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
       h1.idleAgent(right!.session_id!)
 
       await wait(() => expect(capturedSnap).toBeTruthy())
+      if (revoked === 'in-flight') {
+        const [row] = (await h1.api('GET', 'workflows')).body.items as Summary[]
+        expect(await h1.api('POST', `workflows/${row!.key}/revoke`, { revision: row!.revision, version: row!.version })).toMatchObject({ status: 200 })
+        expect(h1.runtime.store.workflows.activeBatch(assignmentId)?.checkpoint.git.kind).toBe('publishing')
+        expect(git(ticketDir, 'rev-parse', 'HEAD')).toBe(fx.initHead)
+        const [afterRevoke] = (await h1.api('GET', 'workflows')).body.items as Summary[]
+        expect(await h1.api('POST', `workflows/${row!.key}/approve`, approvalOf(afterRevoke!))).toMatchObject({ status: 200 })
+        freeze.resolve()
+        try {
+          await wait(async () => expect((await h1.api('GET', `tickets/${ticket.id}/workflow`)).body)
+            .toMatchObject({ phase: 'blocked', error: expect.stringContaining('already published') }))
+          expect(git(ticketDir, 'rev-parse', 'HEAD')).toBe(expectedTarget)
+          expect(h1.runtime.store.workflows.batch(assignmentId, 2)?.resolution).toBe('applied')
+          expect(h1.runtime.store.workflows.attempts(assignmentId).map(attempt => attempt.round)).toEqual([1, 2, 3])
+          await wait(() => expect(h1.runtime.store.workflows.pendingCleanup()).toEqual([]))
+        } finally { await h1.stop() }
+        return
+      }
       // Pause & close h1 cleanly without letting the frozen promise write after our snapshot, then restore the exact crash DB!
       await h1.api('POST', 'executor/pause', { paused: true })
       freeze.reject(new Error('process killed'))
@@ -1196,6 +1218,29 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
 
       if (windowKind === 'after-target-ref-before-prepared') {
         expect(git(ticketDir, 'rev-parse', targetRefName(fanBatchId))).toBe(expectedTarget)
+      }
+
+      if (revoked === 'before-resume') {
+        const db = new Store(join(stateDir, 'orchestrator.sqlite'))
+        try {
+          const library = new WorkflowLibrary(db, () => true)
+          const [row] = library.list().items
+          library.revoke(row!.key, { revision: row!.revision, version: row!.version })
+        } finally { db.close() }
+        const h2 = await startRuntime({ directory: stateDir, realGit: true })
+        hosts.push(h2)
+        const published = windowKind === 'after-ref-cas-before-sql'
+        expect((await h2.api('GET', `tickets/${ticket.id}/workflow`)).body).toMatchObject({
+          phase: 'blocked', error: expect.stringContaining(published ? 'already published' : 'revoked'),
+        })
+        expect(git(ticketDir, 'rev-parse', 'HEAD')).toBe(published ? expectedTarget : fx.initHead)
+        expect(h2.runtime.store.workflows.batch(assignmentId, 2)?.resolution)
+          .toBe(published ? 'applied' : windowKind === 'at-prepared' ? 'discarded' : 'inspect')
+        expect(h2.runtime.store.workflows.attempts(assignmentId).map(attempt => attempt.round)).toEqual([1, 2, 3])
+        expect(h2.runtime.effects.pending('launch')).toBe(false)
+        await h2.stop()
+        hosts.pop()
+        return
       }
 
       // Restart 1: recovers seamlessly, publishes once, advances to join#4, cleans up!
@@ -1240,13 +1285,17 @@ describe('P1/P2/P3: Hard-crash restart recovery across per-turn checkpoints, all
     await runWindow('at-publishing-after-read-tree')
     await runWindow('after-ref-cas-before-sql')
     await runWindow('after-final-sql-before-cleanup')
+    await runWindow('at-prepared', 'before-resume')
+    await runWindow('at-publishing-after-read-tree', 'before-resume')
+    await runWindow('after-ref-cas-before-sql', 'before-resume')
+    await runWindow('at-publishing-before-read-tree', 'in-flight')
   }, 90_000)
 
   it('recovers from an inspect block when the operator fixes the checkout and triggers POST tickets/:id/retry', async () => {
     const fx = makeGitPrepareFixture()
     const h = await startRuntime({
       realGit: true,
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'inspect-retry',
         source: 'feishu',
         cap: 'accept-edits',
@@ -1357,7 +1406,7 @@ steps:
           'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
         },
       },
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'ro-preset',
         source: 'feishu',
         cap: 'accept-edits',
@@ -1395,7 +1444,7 @@ steps:
           'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
         },
       },
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'custom-preset',
         source: 'feishu',
         cap: 'accept-edits',
@@ -1434,7 +1483,7 @@ steps:
       directory: stateP3a,
       keepDirectory: true,
       realGit: true,
-      workflows: wfP3,
+      approveCatalog: true, workflows: wfP3,
       seed: store => {
         const s = store.settings()
         store.saveSettings({ ...s, executor: { ...s.executor, prepare: fx3.prepareCmd } })
@@ -1488,7 +1537,7 @@ steps:
       directory: stateP3b,
       keepDirectory: true,
       realGit: true,
-      workflows: wfP3,
+      approveCatalog: true, workflows: wfP3,
       seed: store => {
         const s = store.settings()
         store.saveSettings({ ...s, executor: { ...s.executor, prepare: fx4.prepareCmd } })
@@ -1579,7 +1628,7 @@ steps:
 `
     const h = await startRuntime({
       realGit: true,
-      workflows: [{ id: 'm2-slot', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml }],
+      approveCatalog: true, workflows: [{ id: 'm2-slot', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml }],
       seed: store => {
         const s = store.settings()
         store.saveSettings({ ...s, executor: { ...s.executor, maxWorkers: 2, prepare: fx.prepareCmd } })

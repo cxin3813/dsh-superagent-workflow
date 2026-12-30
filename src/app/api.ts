@@ -1,6 +1,7 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { HumanDecision, WorkflowView } from '../executor/workflow/contracts.ts'
+import type { Checked, Detail, Draft, Summary } from './workflow-library.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -31,6 +32,15 @@ export interface Api {
   'POST triggers/:id/requeue': { response: { queued: boolean } }
   'GET decisions': { query?: Paged & { kind?: string; window?: '24h' }; response: DecisionListView }
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
+  'GET workflows': { response: { items: Summary[] } }
+  'GET workflows/:key': { query?: { version?: number }; response: Detail }
+  'POST workflows/validate': { body: Draft; response: Checked }
+  'POST workflows': { body: Draft & { id: string }; response: Detail }
+  'PUT workflows/:key': { body: Draft & { revision: number }; response: Detail }
+  'POST workflows/:key/approve': { body: { revision: number; version: number; sha256: string; specSha256: string }; response: Detail }
+  'POST workflows/:key/revoke': { body: { revision: number; version: number }; response: Detail }
+  'PUT workflows/:key/source': { body: { revision: number; source: string | null }; response: Detail }
+  'DELETE workflows/:key': { body: { revision: number }; response: { deleted: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
   'GET tickets/:id/workflow': { response: WorkflowView }
