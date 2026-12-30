@@ -1,6 +1,7 @@
 /** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { ModelCatalog, ModelCatalogFailure, ModelProviderGroup } from '@deepseek-ai/dsh-api-session-controller/types'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
 
@@ -37,6 +38,51 @@ function modelMismatchError(actual: Pick<ModelSelection, 'provider' | 'model' | 
 
 /** Agents that already have an identity-enforcement `agent/request` hook attached, preventing duplicates across repeated `ensure()` calls. */
 const enforcedAgents = new WeakSet<Agent>()
+
+/**
+ * Load the live model catalog across DSH 0.2 (`sessionController.modelCatalog`) and DSH 0.4 (`ctx.llm` + `agentDefaultModel`).
+ */
+export async function loadModelCatalog(ctx: Context): Promise<ModelCatalog> {
+  const controller = ctx.get('sessionController') as { modelCatalog?: () => Promise<ModelCatalog> } | undefined
+  if (typeof controller?.modelCatalog === 'function') return controller.modelCatalog()
+  const defaultModel = (ctx.get('agentDefaultModel' as never) as { currentSelection?: () => ModelSelection } | undefined)?.currentSelection?.()
+  const providers = ctx.llm.listProviders()
+  const entries = await Promise.all(providers.map(async provider => {
+    try {
+      const models = await ctx.llm.listModels(provider.id)
+      const resolved = await Promise.all(models.map(async model => {
+        const info = await ctx.llm.resolveModelInfo(provider.id, model.id).catch(() => undefined)
+        const reasoning = info?.reasoning === undefined ? undefined : {
+          efforts: info.reasoning.efforts.map(effort => ({
+            id: effort.id, name: effort.name,
+            ...(effort.description === undefined ? {} : { description: effort.description }),
+          })),
+          ...(info.reasoning.defaultEffort === undefined ? {} : { defaultEffort: info.reasoning.defaultEffort }),
+        }
+        return {
+          id: model.id, name: model.name,
+          ...(model.description === undefined ? {} : { description: model.description }),
+          ...(reasoning === undefined ? {} : { reasoning }),
+        }
+      }))
+      return { kind: 'group' as const, group: { id: provider.id, name: provider.name, models: resolved } satisfies ModelProviderGroup }
+    } catch (error) {
+      return {
+        kind: 'failure' as const,
+        failure: { id: provider.id, name: provider.name, message: error instanceof Error ? error.message : String(error) } satisfies ModelCatalogFailure,
+      }
+    }
+  }))
+  const groups = entries.flatMap(entry => entry.kind === 'group' ? [entry.group] : []).filter(group => group.models.length > 0)
+  const failures = entries.flatMap(entry => entry.kind === 'failure' ? [entry.failure] : [])
+  const fallback = groups[0]?.models[0] ? { provider: groups[0].id, model: groups[0].models[0].id } : { provider: '', model: '' }
+  return {
+    default: defaultModel ? { ...defaultModel } : fallback,
+    routableProviders: groups.map(group => group.id),
+    groups,
+    failures,
+  }
+}
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {

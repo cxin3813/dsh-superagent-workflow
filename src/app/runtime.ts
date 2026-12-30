@@ -24,6 +24,7 @@ import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../
 import { DispatchingExecutor } from '../executor/dispatching.ts'
 import { WorkflowLibrary } from './workflow-library.ts'
 import { WorkflowExecutor } from '../executor/workflow/executor.ts'
+import { loadModelCatalog } from './role-models.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -268,7 +269,7 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => loadModelCatalog(this.ctx) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

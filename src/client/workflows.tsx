@@ -383,7 +383,7 @@ function WorkflowEditorForm({
 
     <div className="dt-field" data-wf-path="cap" tabIndex={-1}>
       <span className="dt-field-head">{t('workflow.cap')}</span>
-      <SegmentedControl className="dt-field-segmented" label={t('workflow.cap')} value={draft.cap} disabled={readOnly || busy}
+      <SegmentedControl label={t('workflow.cap')} value={draft.cap} disabled={readOnly || busy}
         options={[
           { value: 'read-only' as const, label: capLabel(t, 'read-only') },
           { value: 'accept-edits' as const, label: capLabel(t, 'accept-edits') },

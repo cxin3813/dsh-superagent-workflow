@@ -4,7 +4,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { initializeRoleModel } from '../src/app/role-models.ts'
+import { initializeRoleModel, loadModelCatalog } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
 async function fixture() {
@@ -62,4 +62,29 @@ it('inherits the host when unset and fails unavailable routes before recording a
   resolve.mockRejectedValueOnce(new Error('unknown provider'))
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+})
+
+it('falls back to ctx.llm when sessionController.modelCatalog is absent (DSH 0.4+)', async () => {
+  const ctx = new Context(); contexts.push(ctx)
+  ctx.reflect.provide('sessionController', {})
+  ctx.reflect.provide('agentDefaultModel' as never, { currentSelection: () => ({ provider: 'magpie', model: 'auto/deepseek-v4.1-flash' }) })
+  ctx.reflect.provide('llm', {
+    listProviders: () => [{ id: 'magpie', name: 'Magpie' }, { id: 'broken', name: 'Broken' }],
+    listModels: async (provider: string) => {
+      if (provider === 'broken') throw new Error('provider offline')
+      return [{ id: 'auto/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }]
+    },
+    resolveModelInfo: async () => ({
+      reasoning: { efforts: [{ id: ReasoningEffortId('high'), name: 'High' }], defaultEffort: ReasoningEffortId('high') },
+    }),
+  })
+  const catalog = await loadModelCatalog(ctx)
+  expect(catalog.default).toEqual({ provider: 'magpie', model: 'auto/deepseek-v4.1-flash' })
+  expect(catalog.routableProviders).toEqual(['magpie'])
+  expect(catalog.groups).toEqual([{
+    id: 'magpie',
+    name: 'Magpie',
+    models: [{ id: 'auto/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } }],
+  }])
+  expect(catalog.failures).toEqual([{ id: 'broken', name: 'Broken', message: 'provider offline' }])
 })
