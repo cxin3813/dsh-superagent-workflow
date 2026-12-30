@@ -326,7 +326,7 @@ describe('report_step validation, model selection, and permission guards', () =>
 
   it('validates report_step arguments, refuses invalid payloads without consuming submission, and seals tools after acceptance', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'branch-wf',
         source: 'feishu',
         cap: 'accept-edits',
@@ -426,7 +426,7 @@ describe('report_step validation, model selection, and permission guards', () =>
 
   it('catches canonical model aliases under review_of and blocks instead of falling back to global default', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'alias-wf',
         source: 'feishu',
         cap: 'read-only',

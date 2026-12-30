@@ -1,7 +1,8 @@
 /**
- * Migrates schema 10→11→12→13 databases in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates schema 10→11→12→13→14 databases in a single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
+import { sha256 } from '../executor/workflow/approval.ts'
 import { basename } from 'node:path'
 import { z } from 'zod'
 import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
@@ -17,7 +18,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 13
+export const SCHEMA_VERSION = 14
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -155,6 +156,71 @@ export function migrateTo13(store: Store): void {
       CREATE INDEX IF NOT EXISTS workflow_batch_cleanup
         ON workflow_batches(assignment_id,first_round) WHERE cleanup_pending=1;
     `)
+  })
+}
+/** Install the versioned approval library and pin existing snapshots once, without decoding legacy rows. */
+export function migrateTo14(store: Store, upgrading: boolean): void {
+  step('the workflow approval library', () => {
+    store.db.exec(`
+      CREATE TABLE workflow_library (
+        key TEXT PRIMARY KEY NOT NULL,
+        id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision >= 1),
+        head_version INTEGER NOT NULL CHECK(head_version >= 1),
+        source TEXT,
+        origin TEXT NOT NULL CHECK(origin IN ('panel','catalog')),
+        deleted_at TEXT CHECK(deleted_at IS NULL OR source IS NULL)
+      );
+      CREATE UNIQUE INDEX workflow_library_id ON workflow_library(id) WHERE deleted_at IS NULL;
+      CREATE UNIQUE INDEX workflow_library_source ON workflow_library(source) WHERE source IS NOT NULL;
+      CREATE TABLE workflow_versions (
+        key TEXT NOT NULL REFERENCES workflow_library(key),
+        version INTEGER NOT NULL CHECK(version >= 1),
+        yaml TEXT NOT NULL,
+        cap TEXT NOT NULL CHECK(cap IN ('read-only','accept-edits')),
+        candidates TEXT NOT NULL CHECK(json_valid(candidates)),
+        name TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        spec_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(key, version)
+      );
+      CREATE TABLE workflow_approvals (
+        key TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision >= 1),
+        action TEXT NOT NULL CHECK(action IN ('approve','revoke')),
+        sha256 TEXT NOT NULL,
+        spec_sha256 TEXT NOT NULL,
+        at TEXT NOT NULL,
+        PRIMARY KEY(key, version, revision),
+        FOREIGN KEY(key, version) REFERENCES workflow_versions(key, version)
+      );
+      CREATE TABLE workflow_ticket_proofs (
+        ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_bindings(ticket_id),
+        kind TEXT NOT NULL CHECK(kind IN ('library','legacy')),
+        plan_sha256 TEXT NOT NULL,
+        key TEXT,
+        version INTEGER,
+        sha256 TEXT,
+        spec_sha256 TEXT,
+        CHECK((kind = 'legacy' AND key IS NULL AND version IS NULL AND sha256 IS NULL AND spec_sha256 IS NULL)
+           OR (kind = 'library' AND key IS NOT NULL AND version IS NOT NULL AND sha256 IS NOT NULL AND spec_sha256 IS NOT NULL)),
+        FOREIGN KEY(key, version) REFERENCES workflow_versions(key, version)
+      );
+      CREATE INDEX workflow_ticket_proofs_library
+        ON workflow_ticket_proofs(key, version) WHERE kind = 'library';
+      CREATE TABLE workflow_catalog_import (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        result TEXT NOT NULL CHECK(result IN ('imported','absent')),
+        at TEXT NOT NULL
+      );
+    `)
+    if (!upgrading) return
+    const insert = store.db.prepare("INSERT INTO workflow_ticket_proofs(ticket_id, kind, plan_sha256) VALUES (?, 'legacy', ?)")
+    for (const row of store.db.prepare('SELECT ticket_id, plan FROM workflow_bindings').iterate()) {
+      insert.run(String(row.ticket_id), sha256(String(row.plan)))
+    }
   })
 }
 /**

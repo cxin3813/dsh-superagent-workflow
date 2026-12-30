@@ -1,4 +1,5 @@
 /** SQLite persistence queries and row validation for workflow bindings, runs, step attempts, and batch checkpoints on the shared Store connection. */
+import { refused, sha256, type LibraryProof } from '../executor/workflow/approval.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   BatchCheckpoint,
@@ -44,20 +45,60 @@ export class SqliteWorkflowStore implements WorkflowStore {
   constructor(private readonly db: DatabaseSync) {}
 
   /** Bind `ticketId` to an immutable workflow `plan` snapshot. */
-  bind(ticketId: string, plan: Plan): void {
+  bind(ticketId: string, plan: Plan, proof?: LibraryProof): void {
+    const snapshot = serializePlan(plan)
     this.db.prepare('INSERT INTO workflow_bindings (ticket_id, workflow_id, plan) VALUES (?, ?, ?)')
-      .run(ticketId, plan.id, serializePlan(plan))
+      .run(ticketId, plan.id, snapshot)
+    if (proof) this.db.prepare(`INSERT INTO workflow_ticket_proofs(ticket_id, kind, plan_sha256, key, version, sha256, spec_sha256)
+      VALUES (?, 'library', ?, ?, ?, ?, ?)`).run(ticketId, sha256(snapshot), proof.key, proof.version, proof.sha256, proof.specSha256)
   }
 
   /** Fast non-throwing check for whether `ticketId` has a row in `workflow_bindings` (never parses JSON). */
   isBound(ticketId: string): boolean {
-    return this.db.prepare('SELECT 1 FROM workflow_bindings WHERE ticket_id = ?').get(ticketId) !== undefined
+    return this.db.prepare('SELECT 1 FROM workflow_bindings WHERE ticket_id = ? UNION ALL SELECT 1 FROM workflow_ticket_proofs WHERE ticket_id = ? LIMIT 1')
+      .get(ticketId, ticketId) !== undefined
+  }
+
+  /** Verify the exact serialized plan once it has been decoded, distinguishing authorization drift from structural corruption. */
+  verifiedSnapshot(ticketId: string): { plan: Plan; proof: LibraryProof | null } | undefined {
+    const row = this.db.prepare(`SELECT b.workflow_id, b.plan, p.kind, p.plan_sha256, p.key, p.version, p.sha256, p.spec_sha256
+      FROM workflow_bindings b LEFT JOIN workflow_ticket_proofs p USING(ticket_id) WHERE b.ticket_id = ?`).get(ticketId)
+    if (!row) {
+      if (this.isBound(ticketId)) throw new WorkflowCorruptError(`Workflow ticket ${ticketId}: proof has no plan binding`)
+      return
+    }
+    const plan = this.decodePlan(row, ticketId)
+    const label = `Workflow "${plan.id}" ticket ${ticketId}`
+    if (row.kind !== 'legacy' && row.kind !== 'library') throw refused('corruptSnapshot', `${label}: missing or invalid approval proof`)
+    if (row.plan_sha256 !== sha256(String(row.plan))) throw refused('hashMismatch', `${label}: plan snapshot hash mismatch`)
+    if (row.kind === 'legacy') {
+      if ([row.key, row.version, row.sha256, row.spec_sha256].some(value => value !== null)) {
+        throw refused('corruptSnapshot', `${label}: unexpected library reference in legacy proof`)
+      }
+      return { plan, proof: null }
+    }
+    if (typeof row.key !== 'string' || typeof row.version !== 'number' || !Number.isSafeInteger(row.version) || row.version < 1
+      || typeof row.sha256 !== 'string' || typeof row.spec_sha256 !== 'string') {
+      throw refused('corruptSnapshot', `${label}: invalid library proof`)
+    }
+    return { plan, proof: { key: row.key, version: row.version, sha256: row.sha256, specSha256: row.spec_sha256 } }
+  }
+
+  /** Locate open/live users of one approved version without decoding other tickets' snapshots. */
+  assignmentsForVersion(key: string, version: number): { ticketId: string; assignmentId: string }[] {
+    return this.db.prepare(`SELECT r.ticket_id, r.assignment_id FROM workflow_ticket_proofs p JOIN workflow_runs r USING(ticket_id)
+      WHERE p.kind = 'library' AND p.key = ? AND p.version = ? AND r.phase IN ('queued','executing','submitted','input','review')`)
+      .all(key, version).map(row => ({ ticketId: String(row.ticket_id), assignmentId: String(row.assignment_id) }))
   }
 
   /** Read the bound workflow `Plan` for `ticketId`, or `undefined` when unbound. */
   plan(ticketId: string): Plan | undefined {
     const row = this.db.prepare('SELECT workflow_id, plan FROM workflow_bindings WHERE ticket_id = ?').get(ticketId)
     if (!row) return undefined
+    return this.decodePlan(row, ticketId)
+  }
+
+  private decodePlan(row: { plan?: unknown; workflow_id?: unknown }, ticketId: string): Plan {
     const plan = deserializePlan(parseJson(row.plan, `workflow_bindings(${ticketId}).plan`))
     if (plan.id !== String(row.workflow_id)) {
       throw new WorkflowCorruptError(`workflow_bindings(${ticketId}) workflow_id mismatch: "${String(row.workflow_id)}" vs "${plan.id}"`)
@@ -70,7 +111,7 @@ export class SqliteWorkflowStore implements WorkflowStore {
     const row = this.db.prepare(`
       SELECT r.assignment_id, r.ticket_id, r.workflow_id, r.phase, r.revision, r.state, r.started_at, r.deadline, r.error, b.plan
       FROM workflow_runs r
-      JOIN workflow_bindings b ON b.ticket_id = r.ticket_id AND b.workflow_id = r.workflow_id
+      LEFT JOIN workflow_bindings b ON b.ticket_id = r.ticket_id AND b.workflow_id = r.workflow_id
       WHERE r.assignment_id = ?
     `).get(assignmentId)
     if (!row) return undefined

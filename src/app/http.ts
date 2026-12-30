@@ -14,12 +14,15 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
-import { WorkflowConflictError, WorkflowError } from '../executor/workflow/contracts.ts'
+import { WorkflowLibraryError } from '../executor/workflow/approval.ts'
+import { WorkflowConflictError, WorkflowCorruptError, WorkflowError } from '../executor/workflow/contracts.ts'
 import type { WorkflowExecutor } from '../executor/workflow/executor.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
+import { ApproveWorkflow, BindWorkflow, CreateWorkflow, DraftSchema, RevokeWorkflow, SaveWorkflow, WorkflowKey, WorkflowLock, WorkflowQuery,
+  validateWorkflow, workflowIssues, type WorkflowLibrary } from './workflow-library.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
@@ -40,7 +43,8 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
-  readonly workflow?: Pick<WorkflowExecutor, 'view' | 'submitDecision'>
+  readonly workflow?: Pick<WorkflowExecutor, 'view' | 'submitDecision' | 'assertStartable'>
+  readonly workflowLibrary?: Pick<WorkflowLibrary, 'list' | 'detail' | 'create' | 'save' | 'approve' | 'revoke' | 'bindSource' | 'delete'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -82,6 +86,9 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
+  if (error instanceof WorkflowLibraryError) return [error.status, { error: error.message, code: error.code,
+    issues: error.issues, currentRevision: error.currentRevision }]
+  if (error instanceof WorkflowCorruptError) return [409, { error: error.message, code: 'corruptSnapshot' }]
   if (error instanceof z.ZodError) {
     const issues = error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message }))
     return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
@@ -153,10 +160,29 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
+const WORKFLOW_DRAFT_BYTES = 2 * 1024 * 1024
+function workflowRequest<T>(schema: z.ZodType<T>, input: unknown, prefix?: string): T {
+  const result = schema.safeParse(input)
+  if (!result.success) throw new WorkflowLibraryError(400, 'invalidRequest', 'Invalid workflow request', workflowIssues(result.error, prefix))
+  return result.data
+}
+async function workflowBody(body: Input<keyof Api>['body'], max?: number): Promise<unknown> {
+  try { return await body(max) }
+  catch (error) {
+    if (error instanceof RouteError) throw new WorkflowLibraryError(400, 'invalidRequest', error.message)
+    throw error
+  }
+}
+
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+  const library = () => {
+    if (!runtime.workflowLibrary) throw new RouteError(404, 'Workflow library not available')
+    return runtime.workflowLibrary
+  }
+  const key = (input: string) => workflowRequest(WorkflowKey, input, 'key')
   return {
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
@@ -190,6 +216,15 @@ function routes(runtime: HttpHost): Routes {
       return decisionList(views(runtime), kind.split(',').filter(Boolean), offset, limit, since)
     },
     'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
+    'GET workflows': () => library().list(),
+    'GET workflows/:key': ({ params, query }) => library().detail(key(params.key), workflowRequest(WorkflowQuery, query).version),
+    'POST workflows/validate': async ({ body }) => validateWorkflow(workflowRequest(DraftSchema, await workflowBody(body, WORKFLOW_DRAFT_BYTES))),
+    'POST workflows': async ({ body }) => library().create(workflowRequest(CreateWorkflow, await workflowBody(body, WORKFLOW_DRAFT_BYTES))),
+    'PUT workflows/:key': async ({ params, body }) => library().save(key(params.key), workflowRequest(SaveWorkflow, await workflowBody(body, WORKFLOW_DRAFT_BYTES))),
+    'POST workflows/:key/approve': async ({ params, body }) => library().approve(key(params.key), workflowRequest(ApproveWorkflow, await workflowBody(body))),
+    'POST workflows/:key/revoke': async ({ params, body }) => library().revoke(key(params.key), workflowRequest(RevokeWorkflow, await workflowBody(body))),
+    'PUT workflows/:key/source': async ({ params, body }) => library().bindSource(key(params.key), workflowRequest(BindWorkflow, await workflowBody(body))),
+    'DELETE workflows/:key': async ({ params, body }) => library().delete(key(params.key), workflowRequest(WorkflowLock, await workflowBody(body))),
     'GET tickets': ({ query }) => {
       const { state, offset, limit } = TicketsQuery.parse(query)
       return ticketList(views(runtime), state, offset, limit)
@@ -203,7 +238,7 @@ function routes(runtime: HttpHost): Routes {
       if (!runtime.workflow) throw new RouteError(404, 'Workflow ticket not found')
       return runtime.workflow.submitDecision(params.id, await body())
     },
-    'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
+    'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.workflow?.assertStartable(id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     'PUT settings/:block': async ({ params, body }) => {
@@ -235,7 +270,16 @@ function match(table: Routes, method: string, segments: string[]) {
     const fits = pattern.length === segments.length && pattern.every((part, index) => part.startsWith(':') || part === segments[index])
     if (verb !== method || !fits) continue
     const params: Record<string, string> = {}
-    pattern.forEach((part, index) => { if (part.startsWith(':')) params[part.slice(1)] = decoded(segments[index]!) })
+    pattern.forEach((part, index) => {
+      if (!part.startsWith(':')) return
+      try { params[part.slice(1)] = decoded(segments[index]!) }
+      catch (error) {
+        if (pattern[0] === 'workflows' && error instanceof RouteError) {
+          throw new WorkflowLibraryError(400, 'invalidRequest', error.message, [{ path: part.slice(1), message: error.message }])
+        }
+        throw error
+      }
+    })
     return { run: run as (input: Input<keyof Api>) => unknown, params }
   }
   return undefined

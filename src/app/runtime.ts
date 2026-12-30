@@ -22,7 +22,7 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { DispatchingExecutor } from '../executor/dispatching.ts'
-import { loadWorkflowCatalog } from '../executor/workflow/contracts.ts'
+import { WorkflowLibrary } from './workflow-library.ts'
 import { WorkflowExecutor } from '../executor/workflow/executor.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
@@ -70,6 +70,7 @@ export class Runtime extends Service implements SourceHost {
   readonly settings: Settings
   readonly executor: DshExecutor
   readonly workflow: WorkflowExecutor
+  readonly workflowLibrary: WorkflowLibrary
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   readonly engine: Engine
@@ -99,7 +100,6 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
-      const workflows = loadWorkflowCatalog(machine.stateDir)
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -117,6 +117,9 @@ export class Runtime extends Service implements SourceHost {
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
       })
+      const workflowLibrary = this.workflowLibrary = new WorkflowLibrary(store, id => sources.instances().some(source => source.id === id),
+        (key, version) => runtime.workflow.recheckVersion(key, version))
+      workflowLibrary.importCatalog(machine.stateDir)
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
@@ -128,6 +131,7 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
         workflowTools: (_agent, _ticket, binding) => workflowStepTools({ resources, workflow: runtime.workflow }, binding),
+        authorizeWorkflow: ticketId => workflowLibrary.assertStartable(ticketId),
         rejectWorkflowWrite: (binding, path) => { runtime.workflow?.rejectWrite(binding, path) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -153,6 +157,7 @@ export class Runtime extends Service implements SourceHost {
         gitIdentity: () => ({ login: setup.deployment.github.login, noreply: setup.deployment.github.noreply }),
         paused: () => this.paused(),
         closing: () => this.closing(),
+        authorize: ticketId => workflowLibrary.assertStartable(ticketId),
         prepareDirectory: (ticket, signal) => this.executor.prepareDirectory(ticket, signal),
       }, {
         health: workerHealth,
@@ -170,8 +175,7 @@ export class Runtime extends Service implements SourceHost {
         outbox, prepareTicket: (ticket, outcome) => {
           const prepared = executor.prepare(ticket, outcome)
           const source = store.triggers.get(prepared.origin.triggerId)?.source
-          const plan = source ? workflows.get(source) : undefined
-          if (plan) store.workflows.bind(prepared.id, plan)
+          if (source) workflowLibrary.prepareTicket(prepared.id, source)
           return prepared
         }, emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
@@ -197,7 +201,7 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, workflow,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -259,8 +263,8 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, workflow, health, machine, masterId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, workflow, health, machine, masterId, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, workflow, workflowLibrary, health, machine, masterId, ready, sourceLinks, setup, passes } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, workflow, workflowLibrary, health, machine, masterId, ready, sourceLinks,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

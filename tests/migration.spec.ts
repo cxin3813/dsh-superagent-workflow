@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { sha256 } from '../src/executor/workflow/approval.ts'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
@@ -13,10 +14,16 @@ let directory: string
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-migration-')) })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
 
+function removeApprovalSchema(db: DatabaseSync): void {
+  db.exec(`DROP TABLE workflow_ticket_proofs; DROP TABLE workflow_approvals; DROP TABLE workflow_versions;
+    DROP TABLE workflow_library; DROP TABLE workflow_catalog_import;`)
+}
+
 /** Seed a SQLite database in the schema 10 layout (including the legacy `outbox.sent` column and `inbox` table). */
 function schema10(path: string, records: Record<string, unknown>, rows: { ticket?: object[]; decision?: object[]; thread?: object[]; trigger?: object[] } = {}): void {
   new Store(path).close()
   const db = new DatabaseSync(path)
+  removeApprovalSchema(db)
   db.exec('DROP TABLE outbox; CREATE TABLE outbox (id TEXT PRIMARY KEY, value TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0)')
   const set = (name: string, value: unknown) => db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
   set('schema', 10)
@@ -164,8 +171,9 @@ it('writes a schema 10 database in its current shape once, so nothing reads an o
   // The schema 6 tables stay, with the rows the schema 7 import left out.
   expect(store.db.prepare("SELECT name FROM sqlite_master WHERE name = 'inbox'").get()).toBeDefined()
   store.close()
-  // Migrating the result again changes nothing.
+  // Replaying v10 conversions from the same rows leaves the ticket unchanged.
   const db = new DatabaseSync(path)
+  removeApprovalSchema(db)
   db.prepare("UPDATE kv SET value='10' WHERE key='schema'").run()
   db.close()
   const again = new Store(path)
@@ -202,7 +210,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 14 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -475,7 +483,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 14 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
@@ -543,6 +551,7 @@ function schema11(path: string): void {
   const store = new Store(path)
   store.close()
   const db = new DatabaseSync(path)
+  removeApprovalSchema(db)
   db.exec('DROP TABLE workflow_batches; DROP TABLE workflow_steps; DROP TABLE workflow_runs; DROP TABLE workflow_bindings;')
   db.prepare("UPDATE kv SET value = '11' WHERE key = 'schema'").run()
   db.close()
@@ -553,18 +562,23 @@ function schema12(path: string): void {
   const store = new Store(path)
   store.close()
   const db = new DatabaseSync(path)
+  removeApprovalSchema(db)
   db.exec('DROP TABLE workflow_batches;')
   db.prepare("UPDATE kv SET value = '12' WHERE key = 'schema'").run()
   db.close()
 }
 
-it('creates schema 13 workflow tables and unique indexes on a fresh database and reopens idempotently', () => {
-  const path = join(directory, 'v13-fresh.sqlite')
+it('creates schema 14 workflow tables and unique indexes on a fresh database and reopens idempotently', () => {
+  const path = join(directory, 'v14-fresh.sqlite')
   const store = new Store(path)
   expect(store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
-  expect(store.get(KV.store.schema)).toBe(13)
+  expect(store.get(KV.store.schema)).toBe(14)
   const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workflow_%' ORDER BY name").all().map(r => r.name)
-  expect(tables).toEqual(['workflow_batches', 'workflow_bindings', 'workflow_runs', 'workflow_steps'])
+  expect(tables).toEqual(['workflow_approvals', 'workflow_batches', 'workflow_bindings', 'workflow_catalog_import',
+    'workflow_library', 'workflow_runs', 'workflow_steps', 'workflow_ticket_proofs', 'workflow_versions'])
+  const proofIndex = store.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'workflow_ticket_proofs_library'").get()
+  expect(proofIndex?.sql).toMatch(/ON workflow_ticket_proofs\(key, version\) WHERE kind = 'library'/)
+  expect(store.db.prepare('SELECT * FROM workflow_catalog_import').all()).toEqual([])
   expect(store.db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 })
 
   // Verify foreign keys, workflow_live partial unique index, workflow_batch_active unique index, and session_id uniqueness.
@@ -596,15 +610,18 @@ it('creates schema 13 workflow tables and unique indexes on a fresh database and
     .run('a1', 4, 's1', binding, null, null, 'none', 0, 1003)).toThrow(/UNIQUE/)
   store.close()
 
-  // Reopening an already-v13 database is idempotent and preserves existing rows.
+  // Reopening an already-v14 database is idempotent and preserves existing rows.
   const reopened = new Store(path)
-  expect(reopened.get(KV.store.schema)).toBe(13)
+  expect(reopened.get(KV.store.schema)).toBe(14)
   expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM workflow_steps').get()).toEqual({ n: 3 })
   expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM workflow_batches').get()).toEqual({ n: 1 })
+  // A v14 binding inserted without its proof cannot be grandfathered upon reopening.
+  expect(reopened.db.prepare('SELECT * FROM workflow_ticket_proofs').all()).toEqual([])
+  expect(() => reopened.workflows.verifiedSnapshot('t1')).toThrow(/missing or invalid approval proof/)
   reopened.close()
 })
 
-it('migrates a real schema 11 database directly to schema 13 without re-running schema 10 conversions', () => {
+it('migrates a real schema 11 database directly to schema 14 without re-running schema 10 conversions', () => {
   const path = join(directory, 'v11-upgrade.sqlite')
   schema11(path)
   const db = new DatabaseSync(path)
@@ -620,7 +637,7 @@ it('migrates a real schema 11 database directly to schema 13 without re-running 
   db.close()
 
   const store = new Store(path)
-  expect(store.get(KV.store.schema)).toBe(13)
+  expect(store.get(KV.store.schema)).toBe(14)
   expect(store.tickets.get('t-old')).toEqual(v11Ticket)
   expect(store.get('legacy-migrated-at' as never)).toBe('sentinel-untouched')
   expect(store.get('prompt-revision' as never)).toBe(1)
@@ -630,7 +647,7 @@ it('migrates a real schema 11 database directly to schema 13 without re-running 
   store.close()
 })
 
-it('migrates a real schema 12 database with live/terminal runs, bindings, steps, and effects to schema 13 intact', () => {
+it('migrates a real schema 12 database with live/terminal runs, bindings, steps, and effects to schema 14 intact', () => {
   const path = join(directory, 'v12-upgrade.sqlite')
   schema12(path)
   const db = new DatabaseSync(path)
@@ -658,30 +675,34 @@ it('migrates a real schema 12 database with live/terminal runs, bindings, steps,
   db.close()
 
   const store = new Store(path)
-  expect(store.get(KV.store.schema)).toBe(13)
+  expect(store.get(KV.store.schema)).toBe(14)
   expect(store.workflows.get('a-live')).toMatchObject({ phase: 'submitted', revision: 2, ticketId: 't-live' })
   expect(store.workflows.get('a-done')).toMatchObject({ phase: 'done', revision: 4, ticketId: 't-done' })
   expect(store.workflows.session('wf-v12-live')).toMatchObject({ assignmentId: 'a-live', step: 's1', round: 1 })
   expect(store.workflows.activeBatch('a-live')).toBeUndefined()
   expect(store.db.prepare("SELECT key FROM effect WHERE kind = 'workflow'").all()).toEqual([{ key: 'a-live' }])
+  expect(store.db.prepare('SELECT ticket_id, kind, plan_sha256, key FROM workflow_ticket_proofs ORDER BY ticket_id').all()).toEqual([
+    { ticket_id: 't-done', kind: 'legacy', plan_sha256: sha256(plan), key: null },
+    { ticket_id: 't-live', kind: 'legacy', plan_sha256: sha256(plan), key: null },
+  ])
   store.close()
 })
 
-it('rolls back atomically when schema 11→13 migration fails mid-DDL, leaving schema at 11 with no partial tables', () => {
+it('rolls back atomically when schema 11→14 migration fails mid-DDL, leaving schema at 11 with no partial tables', () => {
   const path = join(directory, 'v11-rollback.sqlite')
   schema11(path)
   const db = new DatabaseSync(path)
   db.exec('CREATE INDEX workflow_steps ON kv(key)')
   db.close()
 
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 11: its migration to schema 13 failed: the workflow tables: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 11: its migration to schema 14 failed: the workflow tables: /)
   const check = new DatabaseSync(path)
   expect(check.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '11' })
   expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workflow_bindings', 'workflow_runs', 'workflow_batches')").all()).toEqual([])
   check.close()
 })
 
-it('rolls back atomically when schema 12→13 migration fails mid-DDL (after creating workflow_batches), leaving schema at 12 with no partial table', () => {
+it('rolls back atomically when schema 12→14 migration fails mid-DDL (after creating workflow_batches), leaving schema at 12 with no partial table', () => {
   const path = join(directory, 'v12-rollback.sqlite')
   schema12(path)
   const db = new DatabaseSync(path)
@@ -693,7 +714,7 @@ it('rolls back atomically when schema 12→13 migration fails mid-DDL (after cre
   db.exec('CREATE VIEW workflow_batch_active AS SELECT 1')
   db.close()
 
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 12: its migration to schema 13 failed: the workflow batch journal: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 12: its migration to schema 14 failed: the workflow batch journal: /)
   const check = new DatabaseSync(path)
   expect(check.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '12' })
   expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workflow_batches'").all()).toEqual([])
@@ -701,11 +722,40 @@ it('rolls back atomically when schema 12→13 migration fails mid-DDL (after cre
   check.close()
 })
 
-it('rejects schema 14 (newer than current schema 13)', () => {
-  const path = join(directory, 'v14.sqlite')
+it('rejects schema 15 (newer than current schema 14)', () => {
+  const path = join(directory, 'v15.sqlite')
   new Store(path).close()
   const db = new DatabaseSync(path)
-  db.prepare("UPDATE kv SET value = '14' WHERE key = 'schema'").run()
+  db.prepare("UPDATE kv SET value = '15' WHERE key = 'schema'").run()
   db.close()
-  expect(() => new Store(path)).toThrow(/Unsupported orchestrator database version 14/)
+  expect(() => new Store(path)).toThrow(/Unsupported orchestrator database version 15/)
+})
+
+
+it('migrates schema 13 without decoding bad bindings and rolls back if v14 DDL conflicts', () => {
+  const path = join(directory, 'v13.sqlite')
+  new Store(path).close()
+  const db = new DatabaseSync(path)
+  removeApprovalSchema(db)
+  db.prepare("UPDATE kv SET value = '13' WHERE key = 'schema'").run()
+  // A syntactically valid JSON record need not be a valid Plan.
+  db.prepare('INSERT INTO workflow_bindings VALUES (?,?,?)').run('t1', 'wf1', '{}')
+  db.exec('CREATE VIEW workflow_catalog_import AS SELECT 1')
+  db.close()
+  expect(() => new Store(path)).toThrow(/unchanged at schema 13: its migration to schema 14 failed: the workflow approval library/)
+
+  const prior = new DatabaseSync(path)
+  expect(prior.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '13' })
+  expect(prior.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workflow_library'").get()).toBeUndefined()
+  expect(prior.prepare('SELECT plan FROM workflow_bindings').get()).toEqual({ plan: '{}' })
+  prior.exec('DROP VIEW workflow_catalog_import')
+  prior.close()
+
+  const upgraded = new Store(path)
+  try {
+    expect(upgraded.get(KV.store.schema)).toBe(14)
+    expect(upgraded.db.prepare('SELECT kind, plan_sha256 FROM workflow_ticket_proofs WHERE ticket_id = ?').get('t1'))
+      .toEqual({ kind: 'legacy', plan_sha256: sha256('{}') })
+    expect(() => upgraded.workflows.verifiedSnapshot('t1')).toThrow(/Invalid workflow plan snapshot/)
+  } finally { upgraded.close() }
 })

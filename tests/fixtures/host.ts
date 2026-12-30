@@ -155,6 +155,8 @@ export interface StartRuntimeOptions {
   readonly keepDirectory?: boolean
   /** Optional raw catalog written to `<stateDir>/workflows.json` before `new Runtime(...)`. */
   readonly workflows?: unknown
+  /** Explicitly approve newly imported catalog definitions through HTTP in success-path fixtures. */
+  readonly approveCatalog?: boolean
   /** Custom `llm.resolveCallConfig` implementation (e.g. to simulate provider/model aliases). */
   readonly resolveModel?: (value: unknown) => Promise<unknown>
   /** Built-in global/parent tool names visible via `agent.ctx.tools.get(name, parent)` for `restrict` checks. */
@@ -490,6 +492,16 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
+  }
+  if (options.approveCatalog) {
+    // Fresh fixture setups only: re-opening an existing file must never mutate approval history.
+    if (!freshDb) throw new Error('approveCatalog is only for a fresh fixture')
+    const listed = await api('GET', 'workflows')
+    const items = listed.body.items as { key: string; revision: number; version: number; sha256: string; specSha256: string }[]
+    for (const { key, revision, version, sha256, specSha256 } of items) {
+      const response = await api('POST', `workflows/${key}/approve`, { revision, version, sha256, specSha256 })
+      if (response.status !== 200) throw new Error(`Fixture approval failed: ${JSON.stringify(response.body)}`)
+    }
   }
   async function stop() {
     await runtime.stop()

@@ -7,6 +7,9 @@ import { WorkflowConflictError, WorkflowError } from '../src/executor/workflow/c
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
+import type { Detail } from '../src/app/workflow-library.ts'
+import { startRuntime } from './fixtures/host.ts'
+import { approvalOf, INPUT_DRAFT } from './fixtures/workflow.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
@@ -128,4 +131,97 @@ it('maps GET/POST tickets/:id/workflow responses and WorkflowError/WorkflowConfl
   expect(await call('POST', 'tickets/t1/workflow', { action: 'bad' })).toEqual({ status: 400, body: { error: 'Invalid back branch' } })
   expect(await call('POST', 'tickets/t1/workflow', { action: 'stale' })).toEqual({ status: 409, body: { error: 'Revision conflict' } })
   expect(await call('POST', 'tickets/t1/workflow', { action: 'approve' }, { 'x-orchestrator-request': undefined })).toMatchObject({ status: 403 })
+})
+
+it('mounts every workflow route with same-origin checks, strict request shapes and exact version queries', async () => {
+  const h = await startRuntime()
+  try {
+    const call = h.api
+    const { body } = await call('GET', 'workflows')
+    expect(body).toEqual({ items: [] })
+    const { body: created, status } = await call('POST', 'workflows', { ...INPUT_DRAFT, id: 'A / % ß' })
+    expect(status).toBe(200)
+    const { workflow } = created as unknown as Detail
+    const path = `workflows/${workflow.key}`
+    for (const [method, url] of [
+      ['GET', 'workflows'], ['GET', path], ['POST', 'workflows/validate'], ['POST', 'workflows'], ['PUT', path],
+      ['POST', `${path}/approve`], ['POST', `${path}/revoke`], ['PUT', `${path}/source`], ['DELETE', path],
+    ] as const) expect(await call(method, url, undefined, { origin: 'http://other.test' })).toMatchObject({ status: 403 })
+    expect(await call('GET', path)).toMatchObject({ status: 200, body: { workflow: { id: 'A / % ß' } } })
+    expect(await call('GET', `${path}?version=1`)).toMatchObject({ status: 200, body: { selected: { version: 1 } } })
+    for (const version of ['', '0', '-1', '1.5', '1e2', '%20', 'a', '9007199254740992', '01']) {
+      expect(await call('GET', `${path}?version=${version}`)).toMatchObject({
+        status: 400, body: { code: 'invalidRequest', issues: [{ path: 'version' }] },
+      })
+    }
+    expect(await call('GET', `${path}?version=2`)).toMatchObject({ status: 404, body: { code: 'workflowNotFound' } })
+    for (const malformed of ['%', 'not-a-key']) {
+      expect(await call('GET', `workflows/${malformed}`)).toMatchObject({ status: 400, body: { code: 'invalidRequest', issues: [{ path: 'key' }] } })
+    }
+    expect(await call('PUT', path, { ...INPUT_DRAFT, revision: '1' })).toMatchObject({
+      status: 400, body: { code: 'invalidRequest', issues: [{ path: 'revision' }] },
+    })
+    expect(await call('POST', 'workflows/validate', { ...INPUT_DRAFT, approvedAt: 'fake' })).toMatchObject({
+      status: 400, body: { code: 'invalidRequest', issues: [{ path: 'approvedAt' }] },
+    })
+    expect(await call('POST', 'workflows/validate', { ...INPUT_DRAFT, candidates: [{ ...INPUT_DRAFT.candidates[0], route: { provider: 'p' } }] }))
+      .toMatchObject({ status: 400, body: { code: 'invalidRequest', issues: [{ path: 'candidates.0.route.model' }] } })
+    expect(await call('POST', 'workflows/validate', { ...INPUT_DRAFT, yaml: INPUT_DRAFT.yaml + '#' + 'x'.repeat(130 * 1024) })).toMatchObject({ status: 200 })
+    expect(await call('POST', 'workflows/validate', { ...INPUT_DRAFT, yaml: INPUT_DRAFT.yaml + '#' + '好'.repeat(90 * 1024) }))
+      .toMatchObject({ status: 400, body: { code: 'invalidWorkflow', issues: [{ path: 'yaml' }] } })
+    expect(await call('POST', 'workflows/validate', { ...INPUT_DRAFT, yaml: 'x'.repeat(2 * 1024 * 1024) }))
+      .toMatchObject({ status: 400, body: { code: 'invalidRequest' } })
+    expect(await call('PUT', `${path}/source`, { revision: 1, source: 'unknown' })).toMatchObject({ status: 404, body: { code: 'sourceNotFound' } })
+    expect(await call('DELETE', path, { revision: 1 })).toEqual({ status: 200, body: { deleted: true } })
+    expect(await call('GET', path)).toMatchObject({ status: 404, body: { code: 'workflowNotFound' } })
+    const recreated = await call('POST', 'workflows', { ...INPUT_DRAFT, id: workflow.id })
+    expect(recreated.body.workflow).not.toHaveProperty('key', workflow.key)
+    expect(recreated.body.workflow).toMatchObject({ status: 'pending', revision: 1, source: null })
+  } finally { await h.stop() }
+})
+
+it('serializes workflow writers under one optimistic lock and refuses a second claimant for a source', async () => {
+  const h = await startRuntime()
+  try {
+    const create = async (id: string) => (await h.api('POST', 'workflows', { ...INPUT_DRAFT, id })).body as unknown as Detail
+    const paths = (w: Detail['workflow']) => `workflows/${w.key}`
+    const race = async (a: Promise<{status: number; body: Record<string, unknown>}>, b: typeof a, code = 'revisionConflict') => {
+      const results = await Promise.all([a, b])
+      expect(results.map(result => result.status).sort()).toEqual([200, 409])
+      expect(results.find(result => result.status === 409)?.body).toMatchObject({ code })
+      return results.find(result => result.status === 200)!.body as unknown as Detail
+    }
+    const { workflow: first } = await create('first')
+    const path = paths(first)
+    const one = await race(
+      h.api('PUT', path, { ...INPUT_DRAFT, revision: 1, yaml: INPUT_DRAFT.yaml + '# one' }),
+      h.api('PUT', path, { ...INPUT_DRAFT, revision: 1, yaml: INPUT_DRAFT.yaml + '# two' }),
+    )
+    expect(one.versions).toHaveLength(2)
+    await race(
+      h.api('POST', `${path}/approve`, approvalOf(one.workflow)),
+      h.api('PUT', path, { ...INPUT_DRAFT, revision: 2, yaml: INPUT_DRAFT.yaml + '# three' }),
+    )
+    const head = (await h.api('GET', path)).body as unknown as Detail
+    const approved = head.workflow.status === 'approved' ? head : (await h.api('POST', `${path}/approve`, approvalOf(head.workflow))).body as unknown as Detail
+    const v1 = approved.versions.find(version => version.version === 1)!
+    await race(
+      h.api('POST', `${path}/revoke`, { version: approved.workflow.version, revision: approved.workflow.revision }),
+      h.api('POST', `${path}/approve`, approvalOf({ ...approved.workflow, ...v1 })),
+    )
+    const latest = (await h.api('GET', path)).body as unknown as Detail
+    const ready = latest.workflow.status === 'approved' ? latest : (await h.api('POST', `${path}/approve`, approvalOf(latest.workflow))).body as unknown as Detail
+    const { workflow: second } = await create('second')
+    const other = (await h.api('POST', `${paths(second)}/approve`, approvalOf(second))).body as unknown as Detail
+    const bound = await race(
+      h.api('PUT', `${path}/source`, { revision: ready.workflow.revision, source: 'feishu' }),
+      h.api('PUT', `${paths(second)}/source`, { revision: other.workflow.revision, source: 'feishu' }),
+      'sourceInUse',
+    )
+    expect(bound.workflow.source).toBe('feishu')
+    expect((await h.api('GET', 'workflows')).body.items).toHaveLength(2)
+    expect(h.runtime.store.db.prepare("SELECT id FROM workflow_library WHERE source = 'feishu'").all()).toEqual([{ id: bound.workflow.id }])
+    expect(await h.api('DELETE', paths(bound.workflow), { revision: bound.workflow.revision }))
+      .toMatchObject({ status: 409, body: { code: 'workflowInUse' } })
+  } finally { await h.stop() }
 })

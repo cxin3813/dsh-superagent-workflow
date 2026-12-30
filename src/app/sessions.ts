@@ -10,12 +10,14 @@ import { z } from 'zod'
 import { key, latestAssignment, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import {
+  WorkflowCorruptError,
   batchUsesGit,
   isLivePhase,
   isWorkflowSessionId,
   isWritableModelTurn,
   type StepBinding,
 } from '../executor/workflow/contracts.ts'
+import { WorkflowLibraryError } from '../executor/workflow/approval.ts'
 import { laneDirectory, resolveGuardedWritePath } from '../executor/workflow/git-lanes.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -49,6 +51,7 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Narrow business tools (`orchestrator_read` and `report_step`) registered on workflow step sessions. */
   workflowTools?: (agent: Agent, ticket: Ticket, binding: StepBinding) => Tool[]
+  authorizeWorkflow?: (ticketId: string) => void
   /** Callback notified when a managed workflow step attempts a write outside its allowed workspace/paths. */
   rejectWorkflowWrite?: (binding: StepBinding, path: string) => void
 }
@@ -578,6 +581,11 @@ export class Sessions {
         const latest = current && latestAssignment(current)
         if (!current || !liveTicket(current) || latest?.id !== stepBinding.assignmentId || latest.state === 'ended') {
           return 'Ticket ended or assignment superseded; workflow step tools are closed'
+        }
+        try { host.authorizeWorkflow?.(stepBinding.ticketId) }
+        catch (error) {
+          if (error instanceof WorkflowLibraryError || error instanceof WorkflowCorruptError) return error.message
+          throw error
         }
         let latestRun: ReturnType<NonNullable<Store['workflows']>['get']>
         try { latestRun = host.store.workflows?.get(stepBinding.assignmentId) }

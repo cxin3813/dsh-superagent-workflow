@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Summary } from '../src/app/workflow-library.ts'
+import { approvalOf, INPUT_DRAFT } from './fixtures/workflow.ts'
 import { Store } from '../src/app/store.ts'
 import { latestAssignment, liveTicket, runningAssignment } from '../src/core/index.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -105,7 +107,7 @@ function githubIssue(id: string, text: string): Trigger {
 describe('WorkflowExecutor end-to-end serial lifecycle', () => {
   it('runs input -> auto -> review -> done without holding slots on waits or fabricating session links', async () => {
     const h = await startRuntime({
-      workflows: [{ id: 'full-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
+      approveCatalog: true, workflows: [{ id: 'full-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
     })
     hosts.push(h)
 
@@ -226,7 +228,7 @@ describe('WorkflowExecutor end-to-end serial lifecycle', () => {
 
   it('handles review send_back, invalidated output exclusion, back-limit exhaustion, and dropped terminal preservation', async () => {
     const h = await startRuntime({
-      workflows: [{ id: 'full-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
+      approveCatalog: true, workflows: [{ id: 'full-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
     })
     hosts.push(h)
 
@@ -305,7 +307,7 @@ describe('WorkflowExecutor end-to-end serial lifecycle', () => {
 
   it('enforces self-loop send_back limits and max_minutes expiration without forging router limited.by', async () => {
     const h = await startRuntime({
-      workflows: [{ id: 'loop-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: SELF_LOOP_YAML }],
+      approveCatalog: true, workflows: [{ id: 'loop-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: SELF_LOOP_YAML }],
     })
     hosts.push(h)
 
@@ -350,7 +352,7 @@ describe('WorkflowExecutor end-to-end serial lifecycle', () => {
 
   it('blocks silent completion when an unhandled human message arrives before terminal done and allows explicit retry', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'single-review',
         source: 'feishu',
         cap: 'read-only',
@@ -413,7 +415,7 @@ steps:
 
   it('shares maxWorkers=1 between DSH and workflow tickets, respects pause/resume, and handles cancellation during prepare', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'feishu-wf',
         source: 'feishu',
         cap: 'read-only',
@@ -519,7 +521,7 @@ steps:
     const h1 = await startRuntime({
       directory: sharedDir,
       keepDirectory: true,
-      workflows: [{ id: 'rec-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: twoStepYaml }],
+      approveCatalog: true, workflows: [{ id: 'rec-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: twoStepYaml }],
     })
 
     // Ticket A & Ticket B accepted first while unpaused.
@@ -590,7 +592,7 @@ steps:
 
   it('fails an executing step when the agent goes idle after consuming the initial prompt without calling report_step, and isolates corrupt runs per ticket', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'fail-idle-wf',
         source: 'feishu',
         cap: 'read-only',
@@ -648,7 +650,7 @@ steps:
     const h1 = await startRuntime({
       directory: sharedDir,
       keepDirectory: true,
-      workflows: [{ id: 'simple-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: simpleYaml }],
+      approveCatalog: true, workflows: [{ id: 'simple-wf', source: 'feishu', cap: 'read-only', candidates: CANDIDATES, yaml: simpleYaml }],
     })
 
     const badTicket = await h1.acceptedTicket(feishu('1', '@bot 绑定损坏票'))
@@ -691,7 +693,7 @@ steps:
   it('handles cancellation across executing, submitted, input/review waits, model resolution, and retry cleanup serialization', async () => {
     const modelGate = { gate: undefined as PromiseWithResolvers<void> | undefined }
     const h = await startRuntime({
-      workflows: [{ id: 'cancel-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
+      approveCatalog: true, workflows: [{ id: 'cancel-wf', source: 'feishu', cap: 'accept-edits', candidates: CANDIDATES, yaml: FULL_YAML }],
       resolveModel: async value => {
         if (modelGate.gate) await modelGate.gate.promise
         return value
@@ -845,7 +847,7 @@ steps:
 
   it('tracks inputsRead timing, delivery failures, follows-bound ready preservation, max_rounds, and inactive_back', async () => {
     const h = await startRuntime({
-      workflows: [{
+      approveCatalog: true, workflows: [{
         id: 'graph-edge-wf',
         source: 'feishu',
         cap: 'read-only',
@@ -998,7 +1000,7 @@ steps:
       candidates: CANDIDATES,
       yaml: SELF_LOOP_YAML,
     }]
-    const h1 = await startRuntime({ directory: dir, keepDirectory: true, workflows: wfConfig })
+    const h1 = await startRuntime({ directory: dir, keepDirectory: true, approveCatalog: true, workflows: wfConfig })
     const { ticket } = await h1.acceptedTicket(feishu('1', '@bot v12 回填测试'))
     await vi.waitFor(async () => {
       expect(((await h1.api('GET', `tickets/${ticket.id}/workflow`)).body.current as { session_id: string | null } | null)?.session_id).toBeTruthy()
@@ -1029,5 +1031,171 @@ steps:
     const batches = h2.runtime.store.workflows.batches(assignId)
     expect(batches).toHaveLength(1)
     expect(batches[0]).toMatchObject({ firstRound: 1, resolution: 'applied', cleanupPending: false })
+  })
+})
+
+describe('Approval enforcement in passive workflow starts', () => {
+  const config = { ...INPUT_DRAFT, id: 'wake-wf', source: 'feishu' }
+  const catalogRow = async (h: Host) => ((await h.api('GET', 'workflows')).body.items as Summary[])[0]!
+  const revoke = async (h: Host, row: Summary) => {
+    expect(await h.api('POST', `workflows/${row.key}/revoke`, { revision: row.revision, version: row.version })).toMatchObject({ status: 200 })
+  }
+  const complete = async (h: Host, id: string) => {
+    const path = `tickets/${id}/workflow`
+    const { body } = await h.api('GET', path)
+    expect(await h.api('POST', path, {
+      assignment_id: body.assignment_id, revision: body.revision, step: 'ask', round: 1, action: 'input', value: 'yes',
+    })).toMatchObject({ status: 200 })
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(id)?.ended?.outcome).toBe('completed')
+  }
+  const follow = (id: string, root = '1') => feishu(id, '补充日志', { mentions: [], root_id: `om_${root}` })
+
+  it('keeps the wake trigger and input, and reports exactly once after restarting before drive', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'wf-blocked-restart-'))
+    dirs.push(directory)
+    const h = await startRuntime({ directory, keepDirectory: true, workflows: [config], approveCatalog: true })
+    let id: string, assignmentId: string
+    const next = follow('2')
+    try {
+      const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修复回归'))
+      id = ticket.id
+      await complete(h, id)
+      await revoke(h, await catalogRow(h))
+
+      // Stop dispatch, not Engine writes: simulate process loss immediately after the receive transaction commits.
+      await h.runtime.effects.drain()
+      const prepare = vi.spyOn(h.runtime.executor, 'prepareDirectory')
+      expect(h.runtime.receive(next)).toBe('stored')
+      const { store } = h.runtime
+      const current = store.tickets.get(id)!
+      const assignment = latestAssignment(current)!
+      assignmentId = assignment.id
+      expect(current.ended).toBeUndefined()
+      expect(assignment).toMatchObject({ state: 'pending' })
+      expect(assignment.report).toBeUndefined()
+      expect(store.triggers.get(next.id)?.text).toBe(next.text)
+      expect(store.triggers.disposition(next.id)?.fanout).toContain(id)
+      const received = current.inputs.find(input => input.kind === 'trigger' && input.triggerId === next.id)!
+      expect(current.undelivered).toContain(received.id)
+      expect(store.workflows.get(assignmentId)).toMatchObject({ phase: 'blocked', revision: 0, deadline: null,
+        state: { status: { kind: 'aborted' }, rounds: 0, batch: [], received: [] } })
+      expect(store.workflows.batches(assignmentId)).toEqual([])
+      expect(store.workflows.attempts(assignmentId)).toEqual([])
+      expect(h.runtime.effects.pending('workflow', assignmentId)).toBe(true)
+      expect(h.runtime.effects.pending('launch')).toBe(false)
+      expect(prepare).not.toHaveBeenCalled()
+    } finally { await h.stop() }
+
+    const reopened = await startRuntime({ directory, keepDirectory: true })
+    hosts.push(reopened)
+    const { store, engine } = reopened.runtime
+    await reopened.runtime.idle()
+    const snapshot = store.tickets.get(id!)!
+    expect(latestAssignment(snapshot)).toMatchObject({ id: assignmentId!, state: 'pending', report: { state: 'blocked', summary: expect.stringContaining('revoked') } })
+    expect(store.workflows.batches(assignmentId!)).toEqual([])
+    expect(reopened.runtime.effects.pending('workflow', assignmentId!)).toBe(false)
+    expect(reopened.runtime.executor.activeCount()).toBe(0)
+    expect([...reopened.agents.keys()].filter(key => key.startsWith('wf-') || key.startsWith('worker-'))).toEqual([])
+    const report = vi.spyOn(engine, 'report')
+    reopened.runtime.effects.enqueue('workflow', assignmentId!, { ticketId: id!, assignmentId: assignmentId! })
+    expect(reopened.runtime.receive(next)).toBe('duplicate')
+    await reopened.runtime.idle()
+    expect(report).not.toHaveBeenCalled()
+    expect(store.tickets.get(id!)).toEqual(snapshot)
+
+    const restored = await catalogRow(reopened)
+    expect(await reopened.api('POST', `workflows/${restored.key}/approve`, approvalOf(restored))).toMatchObject({ status: 200 })
+    expect(await reopened.api('POST', `tickets/${id!}/retry`)).toMatchObject({ status: 200 })
+    await reopened.runtime.idle()
+    const replacement = latestAssignment(store.tickets.get(id!)!)!
+    expect(replacement.id).not.toBe(assignmentId!)
+    report.mockClear()
+    reopened.runtime.effects.enqueue('workflow', assignmentId!, { ticketId: id!, assignmentId: assignmentId! })
+    await reopened.runtime.idle()
+    expect(report).not.toHaveBeenCalled()
+    expect(latestAssignment(store.tickets.get(id!)!)).toEqual(replacement)
+  })
+
+  it.each(['addInput', 'resume'] as const)('blocks a pending binding with no Run during %s without fabricating a batch', async entrance => {
+    const directory = mkdtempSync(join(tmpdir(), 'wf-unstarted-'))
+    dirs.push(directory)
+    const h = await startRuntime({ directory, keepDirectory: true, workflows: [config], approveCatalog: true })
+    hosts.push(h)
+    // Model a persisted pending assignment whose start callback did not yet create rows.
+    const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修复'))
+    const { store } = h.runtime
+    const row = await catalogRow(h)
+    const current = store.tickets.get(ticket.id)!
+    const assignment = latestAssignment(current)!
+    await h.runtime.effects.drain()
+    store.atomic(() => {
+      for (const table of ['workflow_batches', 'workflow_steps', 'workflow_runs']) {
+        store.db.prepare(`DELETE FROM ${table} WHERE assignment_id = ?`).run(assignment.id)
+      }
+      assignment.state = 'pending'
+      delete assignment.report
+      delete current.attention
+      store.tickets.save(current)
+      store.db.prepare("UPDATE workflow_versions SET yaml = yaml || '# drift' WHERE key = ?").run(row.key)
+    })
+    const next = follow('2')
+    const assignmentId = assignment.id
+    if (entrance === 'addInput') {
+      expect(h.runtime.receive(next)).toBe('stored')
+      expect(store.triggers.disposition(next.id)?.fanout).toContain(ticket.id)
+      expect(store.tickets.get(ticket.id)?.inputs).toContainEqual(expect.objectContaining({ triggerId: next.id }))
+      expect(store.workflows.get(assignmentId)).toMatchObject({ phase: 'blocked', error: expect.stringContaining('hash mismatch') })
+    } else {
+      await h.stop()
+      hosts.pop()
+      const reopened = await startRuntime({ directory, keepDirectory: true })
+      hosts.push(reopened)
+      await reopened.runtime.idle()
+      expect(reopened.runtime.store.workflows.get(assignmentId)).toMatchObject({ phase: 'blocked', error: expect.stringContaining('hash mismatch') })
+      expect(latestAssignment(reopened.runtime.store.tickets.get(ticket.id)!)?.report).toMatchObject({ state: 'blocked' })
+      expect(reopened.runtime.store.workflows.batches(assignmentId)).toEqual([])
+      expect(reopened.runtime.store.workflows.attempts(assignmentId)).toEqual([])
+      expect(reopened.runtime.executor.activeCount()).toBe(0)
+    }
+  })
+
+  it('keeps evaluating after an unauthorized passive wake during a pause backlog scan', async () => {
+    const h = await startRuntime({ workflows: [config], approveCatalog: true })
+    hosts.push(h)
+    const first = await h.acceptedTicket(feishu('1', '@bot 任务一'))
+    const row = await catalogRow(h)
+    expect(await h.api('PUT', `workflows/${row.key}`, { ...INPUT_DRAFT, revision: row.revision, yaml: INPUT_DRAFT.yaml + '# V2' }))
+      .toMatchObject({ status: 200 })
+    const v2 = await catalogRow(h)
+    expect(await h.api('POST', `workflows/${row.key}/approve`, approvalOf(v2))).toMatchObject({ status: 200 })
+    const second = await h.acceptedTicket(feishu('2', '@bot 任务二'))
+    await complete(h, first.ticket.id)
+    await complete(h, second.ticket.id)
+    const current = await catalogRow(h)
+    await revoke(h, { ...current, version: 1 })
+
+    const { engine, store } = h.runtime
+    store.saveSettings({ ...store.settings(), paused: true })
+    // SQLite scans newest first. Queue a new Eval and two ended tickets, invalid first in scan order.
+    const bad = follow('4', '1'), good = follow('3', '2'), candidate = feishu('5', '@bot 需要新评估')
+    expect(h.runtime.receive(bad)).toBe('stored')
+    expect(h.runtime.receive(good)).toBe('stored')
+    expect(h.runtime.receive(candidate)).toBe('stored')
+    expect(store.tickets.get(first.ticket.id)?.ended).toBeDefined()
+    // Force the failing row first in the actual store scan order, without manipulating business state.
+    const old = store.tickets.get(first.ticket.id)!
+    store.db.prepare('UPDATE ticket SET rowid = (SELECT max(rowid) + 1 FROM ticket) WHERE id = ?').run(old.id)
+    store.saveSettings({ ...store.settings(), paused: false })
+    engine.evaluateDue()
+    expect(store.tickets.get(first.ticket.id)?.ended).toBeUndefined()
+    expect(store.tickets.get(second.ticket.id)?.ended).toBeUndefined()
+    expect(engine.candidate(candidate.id)).toBeDefined()
+    engine.evaluateDue()
+    expect(store.tickets.get(first.ticket.id)?.assignments).toHaveLength(2)
+    expect(store.tickets.get(second.ticket.id)?.assignments).toHaveLength(2)
+    await h.runtime.idle()
+    expect((await h.api('GET', `tickets/${first.ticket.id}/workflow`)).body.phase).toBe('blocked')
+    expect((await h.api('GET', `tickets/${second.ticket.id}/workflow`)).body.phase).toBe('input')
   })
 })
