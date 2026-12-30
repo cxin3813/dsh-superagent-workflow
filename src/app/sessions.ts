@@ -203,9 +203,7 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     if (stepBinding) {
-      let run: ReturnType<NonNullable<Store['workflows']>['get']>
-      try { run = this.host.store.workflows?.get(stepBinding.assignmentId) }
-      catch { run = undefined }
+      const run = this.host.store.workflows?.get(stepBinding.assignmentId)
       const managedWritable = !!(run && batchUsesGit(run.plan, run.state.batch) && isWritableModelTurn(run.plan, stepBinding.step))
       const headerCwd = result.agent.session.header?.cwd
       if (managedWritable) {

@@ -242,7 +242,11 @@ describe('WorkflowExecutor end-to-end serial lifecycle', () => {
     const build2 = (v.body.current as { session_id: string }).session_id
     await h.runTool(build2, 'report_step', { note: '旧实现 v1' })
     h.idleAgent(build2)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('review'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('review')
+      expect(cur?.session_id).toBeTruthy()
+    })
 
     v = await h.api('GET', `tickets/${ticket.id}/workflow`)
     const rev3 = (v.body.current as { session_id: string }).session_id
@@ -759,7 +763,11 @@ steps:
     const buildSess = ((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
     await h.runTool(buildSess, 'report_step', { note: 'build ok' })
     h.idleAgent(buildSess)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('review'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('review')
+      expect(cur?.session_id).toBeTruthy()
+    })
     const revSess = ((await h.api('GET', `tickets/${tRev.ticket.id}/workflow`)).body.current as { session_id: string }).session_id
     await h.runTool(revSess, 'report_step', { outcome: '通过', document: '# ok' })
     h.idleAgent(revSess)
@@ -903,7 +911,11 @@ steps:
 
     await h.runTool(s1, 'report_step', { outcome: 'direct', note: 'skip mid' })
     h.idleAgent(s1)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${t1.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('check'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${t1.ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('check')
+      expect(cur?.session_id).toBeTruthy()
+    })
     v = await h.api('GET', `tickets/${t1.ticket.id}/workflow`)
     const s2 = (v.body.current as { session_id: string }).session_id
     await h.runTool(s2, 'report_step', { outcome: 'back-mid', note: 'try inactive back' })
@@ -920,12 +932,20 @@ steps:
     const r1 = (v.body.current as { session_id: string }).session_id
     await h.runTool(r1, 'report_step', { outcome: 'via-mid', note: 'go mid' })
     h.idleAgent(r1)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${t2.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('mid'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${t2.ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('mid')
+      expect(cur?.session_id).toBeTruthy()
+    })
     v = await h.api('GET', `tickets/${t2.ticket.id}/workflow`)
     const r2 = (v.body.current as { session_id: string }).session_id
     await h.runTool(r2, 'report_step', { note: 'mid ok' })
     h.idleAgent(r2)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${t2.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('check'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${t2.ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('check')
+      expect(cur?.session_id).toBeTruthy()
+    })
     v = await h.api('GET', `tickets/${t2.ticket.id}/workflow`)
     const r3 = (v.body.current as { session_id: string }).session_id
     await h.runTool(r3, 'report_step', { outcome: 'back-entry', note: 'exhaust rounds' })
@@ -943,7 +963,11 @@ steps:
     const p1 = (v.body.current as { session_id: string }).session_id
     await h.runTool(p1, 'report_step', { outcome: 'direct', note: 'go check' })
     h.idleAgent(p1)
-    await vi.waitFor(async () => expect(((await h.api('GET', `tickets/${t3.ticket.id}/workflow`)).body.current as { step: string } | null)?.step).toBe('check'))
+    await vi.waitFor(async () => {
+      const cur = (await h.api('GET', `tickets/${t3.ticket.id}/workflow`)).body.current as { step: string; session_id: string | null } | null
+      expect(cur?.step).toBe('check')
+      expect(cur?.session_id).toBeTruthy()
+    })
     v = await h.api('GET', `tickets/${t3.ticket.id}/workflow`)
     const p2 = (v.body.current as { session_id: string }).session_id
     await h.runTool(p2, 'report_step', { outcome: 'ok', note: 'PR ready for merge' })
