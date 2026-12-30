@@ -8,10 +8,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import {
   LaneError,
+  batchRefPrefix,
   gitLanes,
   laneDirectory,
   laneRootDirectory,
   matchesAllowedPath,
+  recoveryRefName,
   resolveGuardedWritePath,
   targetRefName,
   turnRefName,
@@ -135,18 +137,23 @@ describe('G1: matchesAllowedPath & resolveGuardedWritePath matrix', () => {
     expect(matchesAllowedPath('sub/.git/HEAD', ['**'])).toBe(false)
   })
 
-  it('guards live tool writes against workspace escape, symlink traversal, .git, and allowed_paths', () => {
+  it('guards live tool writes against workspace escape, live/dangling symlink traversal (M5), .git/.GIT, and allowed_paths', () => {
     const dir = tempDir('guard-path-')
     const outside = tempDir('guard-outside-')
     mkdirSync(join(dir, 'src'), { recursive: true })
     symlinkSync(outside, join(dir, 'src', 'escape-link'))
+    symlinkSync(join(outside, 'does-not-exist.ts'), join(dir, 'src', 'dangling-outside.ts'))
+    symlinkSync('./missing-inside.ts', join(dir, 'src', 'dangling-inside.ts'))
 
     expect(resolveGuardedWritePath(dir, 'src/ok.ts', ['src/**'])).toEqual({ ok: true, relPath: 'src/ok.ts' })
     expect(resolveGuardedWritePath(dir, join(dir, 'src/ok.ts'), ['src/**'])).toEqual({ ok: true, relPath: 'src/ok.ts' })
     expect(resolveGuardedWritePath(dir, 'docs/nope.md', ['src/**']).ok).toBe(false)
     expect(resolveGuardedWritePath(dir, '../outside.ts', ['**']).ok).toBe(false)
     expect(resolveGuardedWritePath(dir, '.git/HEAD', ['**']).ok).toBe(false)
+    expect(resolveGuardedWritePath(dir, '.GIT/config', ['**']).ok).toBe(false)
     expect(resolveGuardedWritePath(dir, 'src/escape-link/pwn.ts', ['src/**']).ok).toBe(false)
+    expect(resolveGuardedWritePath(dir, 'src/dangling-outside.ts', ['src/**']).ok).toBe(false)
+    expect(resolveGuardedWritePath(dir, 'src/dangling-inside.ts', ['src/**']).ok).toBe(false)
   })
 })
 
@@ -310,8 +317,32 @@ describe('G3 & Observe: Sequential trial integration, conflicts, identical/non-o
       turn: { step: 's2', round: 2 },
     })
     expect(git(fx.ticketWorktree, 'rev-parse', 'HEAD')).toBe(origin.base)
-    expect(existsSync(join(origin.gitDir, 'CHERRY_PICK_HEAD'))).toBe(false)
-    expect(existsSync(join(origin.gitDir, 'MERGE_HEAD'))).toBe(false)
+    expect(git(fx.ticketWorktree, 'status', '--porcelain')).toBe('')
+    expect(git(fx.ticketWorktree, 'diff', '--cached', '--name-only')).toBe('')
+    expect(git(fx.ticketWorktree, 'worktree', 'list', '--porcelain')).not.toContain(join(laneRootDirectory(fx.stateDir, b1.id), 'integrate'))
+
+    // 1b. 3rd branch conflicts with earlier merged branches (s1 + s2 merge cleanly, s3 conflicts with s1!)
+    const b3c: LaneBatch = { assignmentId: 'a-conf3', firstRound: 1, id: randomUUID(), origin }
+    const c1 = await lanes.create(b3c, { step: 's1', round: 1 }, sig)
+    const c2 = await lanes.create(b3c, { step: 's2', round: 2 }, sig)
+    const c3 = await lanes.create(b3c, { step: 's3', round: 3 }, sig)
+    writeRel(c1, 'src/index.ts', 'export const a = 10\nexport const b = 2\nexport const c = 3\n')
+    writeRel(c2, 'docs/guide.md', '# Updated Guide\n')
+    writeRel(c3, 'src/index.ts', 'export const a = 99\nexport const b = 2\nexport const c = 3\n')
+    const ca1 = await lanes.seal(b3c, { step: 's1', round: 1 }, undefined, sig)
+    const ca2 = await lanes.seal(b3c, { step: 's2', round: 2 }, undefined, sig)
+    const ca3 = await lanes.seal(b3c, { step: 's3', round: 3 }, undefined, sig)
+    await expect(lanes.integrate(b3c, [
+      { step: 's1', round: 1, audit: ca1 },
+      { step: 's2', round: 2, audit: ca2 },
+      { step: 's3', round: 3, audit: ca3 },
+    ], sig)).rejects.toMatchObject({
+      kind: 'conflict',
+      paths: ['src/index.ts'],
+      turn: { step: 's3', round: 3 },
+    })
+    expect(git(fx.ticketWorktree, 'rev-parse', 'HEAD')).toBe(origin.base)
+    expect(git(fx.ticketWorktree, 'status', '--porcelain')).toBe('')
 
     // 2. Delete/modify conflict -> blocked
     const b2: LaneBatch = { assignmentId: 'a-del', firstRound: 1, id: randomUUID(), origin }
@@ -360,6 +391,97 @@ describe('G3 & Observe: Sequential trial integration, conflicts, identical/non-o
     // Commit parent chain has 2 commits (first, third; identical dup skipped): B -> c1 -> target
     const revList = git(fx.ticketWorktree, 'rev-list', `${origin.base}..${target!}`).split('\n').filter(Boolean)
     expect(revList).toHaveLength(2)
+
+    // M4: Re-running `integrate()` when `targetRefName` already exists (crash between update-ref target and SQLite `prepared`)
+    // reuses the matching target OID by chain verification instead of failing with an owner error!
+    const reIntegrated = await lanes.integrate(b3, [
+      { step: 'first', round: 1, audit: oka1 },
+      { step: 'dup', round: 2, audit: oka2 },
+      { step: 'third', round: 3, audit: oka3 },
+    ], sig)
+    expect(reIntegrated).toBe(target)
+
+    // Tampered target ref pointing to an unrelated commit still fails with `owner` error!
+    git(fx.ticketWorktree, 'update-ref', targetRefName(b3.id), origin.base)
+    await expect(lanes.integrate(b3, [
+      { step: 'first', round: 1, audit: oka1 },
+      { step: 'dup', round: 2, audit: oka2 },
+      { step: 'third', round: 3, audit: oka3 },
+    ], sig)).rejects.toMatchObject({ kind: 'owner' })
+    git(fx.ticketWorktree, 'update-ref', targetRefName(b3.id), target!)
+
+    // Full cleanup verification: worktree list, commonDir/worktrees/* admin entries, private refs, and idempotency
+    const b3Record: BatchRecord = {
+      assignmentId: b3.assignmentId,
+      firstRound: b3.firstRound,
+      id: b3.id,
+      resolution: 'applied',
+      cleanupPending: true,
+      checkpoint: {
+        version: 1,
+        turns: [
+          { step: 'first', round: 1, phase: 'ready', audit: oka1 },
+          { step: 'dup', round: 2, phase: 'ready', audit: oka2 },
+          { step: 'third', round: 3, phase: 'ready', audit: oka3 },
+        ],
+        git: { kind: 'prepared', origin, target: target! },
+        dropRound: null,
+        delivery: null,
+      },
+    }
+    await lanes.cleanup(b3Record, fx.ticketWorktree, sig)
+    expect(existsSync(laneRootDirectory(fx.stateDir, b3.id))).toBe(false)
+    expect(git(fx.ticketWorktree, 'worktree', 'list', '--porcelain')).not.toContain(b3.id)
+    expect(git(fx.ticketWorktree, 'for-each-ref', batchRefPrefix(b3.id).slice(0, -1))).toBe('')
+    expect(git(fx.ticketWorktree, 'worktree', 'list', '--porcelain')).toContain(realpathSync(fx.unrelatedWorktree))
+    // Second cleanup call is idempotent
+    await lanes.cleanup(b3Record, fx.ticketWorktree, sig)
+  }, 30_000)
+
+  it('rejects symlink replacement on lane removal (M6) and throws on ref CAS mismatch during cleanup (M7)', async () => {
+    const fx = createRepoFixture()
+    const lanes = gitLanes(fx.makeHost())
+    const sig = AbortSignal.timeout(30_000)
+    const origin = await lanes.baseline(fx.ticketWorktree, sig)
+
+    // M6: Replace r-1 with a symlink pointing to an external directory -> removeTurn MUST throw owner error without touching external dir!
+    const batch: LaneBatch = { assignmentId: 'a-m6', firstRound: 1, id: randomUUID(), origin }
+    const lane1 = await lanes.create(batch, { step: 's1', round: 1 }, sig)
+    await lanes.removeTurn(batch, { step: 's1', round: 1 }, sig)
+    const victimDir = tempDir('m6-victim-')
+    writeFileSync(join(victimDir, 'precious.txt'), 'do-not-delete')
+    symlinkSync(victimDir, lane1)
+    await expect(lanes.removeTurn(batch, { step: 's1', round: 1 }, sig)).rejects.toMatchObject({ kind: 'owner' })
+    expect(readFileSync(join(victimDir, 'precious.txt'), 'utf8')).toBe('do-not-delete')
+    rmSync(lane1)
+
+    // M7: Tampered private ref OID causes cleanup() to throw instead of silently swallowing failure!
+    const b7: LaneBatch = { assignmentId: 'a-m7', firstRound: 1, id: randomUUID(), origin }
+    const l7 = await lanes.create(b7, { step: 's1', round: 1 }, sig)
+    writeRel(l7, 'src/m7.ts', 'export const m7 = 1\n')
+    const a7 = await lanes.seal(b7, { step: 's1', round: 1 }, ['src/**'], sig)
+    expect(a7.kind).toBe('commit')
+    const preserved = await lanes.preserveRecoveryRefs!(b7, [{ step: 's1', round: 1, audit: a7 }], sig)
+    expect(preserved).toHaveLength(1)
+    expect(git(fx.ticketWorktree, 'rev-parse', recoveryRefName(b7.id, 1))).toBe(a7.kind === 'commit' ? a7.oid : '')
+    // Overwrite turn ref with origin.base so checkpoint OID CAS fails!
+    git(fx.ticketWorktree, 'update-ref', turnRefName(b7.id, 1), origin.base)
+    await expect(lanes.cleanup({
+      assignmentId: b7.assignmentId,
+      firstRound: b7.firstRound,
+      id: b7.id,
+      resolution: 'discarded',
+      cleanupPending: true,
+      checkpoint: {
+        version: 1,
+        turns: [{ step: 's1', round: 1, phase: 'ready', audit: a7 }],
+        git: { kind: 'open', origin },
+        dropRound: null,
+        delivery: null,
+      },
+    }, fx.ticketWorktree, sig)).rejects.toThrow(LaneError)
+    // Recovery ref remains intact!
+    expect(git(fx.ticketWorktree, 'rev-parse', recoveryRefName(b7.id, 1))).toBe(a7.kind === 'commit' ? a7.oid : '')
   }, 30_000)
 
   it('publishes cleanly on a detached HEAD checkout without attaching a branch', async () => {

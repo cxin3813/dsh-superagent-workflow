@@ -116,7 +116,12 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private readonly turnControllers = new Map<string, AbortController>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly stopping = new Map<string, Promise<void>>()
+  /** In-flight batch publishers keyed by `assignmentId` (for same-assignment dedup). */
   private readonly publishers = new Map<string, Promise<void>>()
+  /** In-flight batch publishers keyed by `ticketId` (so a new assignment waits for an old publisher on the same checkout). */
+  private readonly ticketPublishers = new Map<string, Promise<void>>()
+  /** Active lane/Git writer tasks (launch, seal, integrate, publish) grouped by `assignmentId` so cleanup never races a writer. */
+  private readonly assignmentWriters = new Map<string, Set<Promise<void>>>()
   /** Handed-off workflow step sessions currently holding a worker slot (keyed by `sessionId`). */
   private readonly liveSlots = new Map<string, StepBinding>()
   /** Active per-session settle/audit tasks so one slow brother never blocks another's timeout or audit. */
@@ -125,6 +130,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private readonly consumedPrompts = new Map<string, Set<string>>()
   /** Tracked async tasks awaited boundedly during `shutdown()`. */
   private readonly tasks = new Set<Promise<void>>()
+  /** Cached idempotent shutdown promise. */
+  private shutdownPromise?: Promise<void>
   private readonly now: () => number
   private readonly submittedWaitMs: number
   private readonly laneHost: LaneHost
@@ -244,7 +251,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
     store.afterCommit(() => {
       this.releaseRun(assignment.id, stopReason)
-      this.trackStop(ticket.id, this.cleanupAfterStop(ticket.id, sessionIds, stopReason, closedBatch, ticketDir, wasPublishing))
+      this.trackStop(ticket.id, this.cleanupAfterStop(ticket.id, assignment.id, sessionIds, stopReason, closedBatch, ticketDir, wasPublishing))
     })
   }
 
@@ -657,290 +664,299 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     if (initialCheck === 'corrupt') return
     if (!initialCheck) return
 
-    // Wait for any previous stop/publisher cleanup on this ticket BEFORE reserving a worker slot.
-    await this.waitStopping(ticketId)
-    if (this.host.closing()) throw new Later('dsh-superagent is stopping')
-    if (this.host.paused()) throw new Later('Processing is paused')
+    // Fail fast with `Later` while previous stop/publisher cleanup runs on this ticket so we never hold an Effects concurrency slot idle.
+    if (this.hasActiveStoppingOrPublisher(ticketId)) {
+      throw new Later('Previous workflow stop or publication cleanup is still in progress')
+    }
 
-    // Reserve a worker slot synchronously before any further await.
-    this.host.slots.reserve(sessionId, 'launch')
-    let movedToStarting = false
-    let accepted = false
-    try {
-      const signal = this.turnSignalFor(assignmentId, sessionId)
-      const started = store.atomic(() => {
-        if (this.host.closing()) throw new Later('dsh-superagent is stopping')
-        if (this.host.paused()) throw new Later('Processing is paused')
-        signal.throwIfAborted()
-        const snap = this.readLaunchableTurn(ticketId, assignmentId, batchId, turn)
-        if (!snap || snap === 'corrupt') return undefined
-        const { ticket, run, batch, turnIdx } = snap
-        const nextTurns = batch.checkpoint.turns.map((item, idx) =>
-          idx === turnIdx ? { ...item, phase: 'starting' as const } : item,
-        )
-        const nextBatch: BatchRecord = { ...batch, checkpoint: { ...batch.checkpoint, turns: nextTurns } }
-        store.workflows.saveBatch(nextBatch, 'active')
-        store.workflows.save({ ...run, phase: aggregateRunPhase(nextTurns, null), error: null }, run.revision)
-        return { ticket, run, batch: nextBatch }
-      })
-      if (!started) return
-      movedToStarting = true
-
-      const checkStillStarting = () => {
-        if (this.host.closing()) throw new Later('dsh-superagent is stopping')
-        if (this.host.paused()) throw new Later('Processing is paused')
-        signal.throwIfAborted()
-        const t = store.tickets.get(ticketId)
-        const a = t && latestAssignment(t)
-        const r = store.workflows.get(assignmentId)
-        const b = store.workflows.activeBatch(assignmentId)
-        if (!t || !liveTicket(t) || a?.id !== assignmentId || a.state === 'ended' || !r || !isLivePhase(r.phase) || !b || b.id !== batchId) {
-          return undefined
-        }
-        if (r.deadline !== null && this.now() >= r.deadline) return undefined
-        if (b.checkpoint.dropRound !== null) return undefined
-        const tc = b.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
-        if (!tc || tc.phase !== 'starting') return undefined
-        return { ticket: t, run: r, batch: b }
-      }
-
-      // First turn establishes workspace directory (and Git baseline if managed) before admitting siblings.
-      const workspace = started.ticket.execution?.directory ?? ''
-      const workspaceExists = workspace ? await stat(workspace).then(() => true, () => false) : false
-      if (!workspaceExists) {
-        await this.host.prepareDirectory(started.ticket, signal)
-      }
-      let snap = checkStillStarting()
-      if (!snap) return
-
-      if (snap.batch.checkpoint.git.kind === 'needs_base') {
-        let origin: Baseline
-        try {
-          origin = await this.lanes.baseline(workspace, signal)
-        } catch (error) {
-          if (signal.aborted || this.host.closing()) return
-          if (error instanceof LaneError && (error.kind === 'baseline' || error.kind === 'owner' || error.kind === 'drift')) {
-            this.blockRun(ticketId, assignmentId, error.message)
-            return
-          }
-          throw error
-        }
-        const savedBase = store.atomic(() => {
-          const cur = checkStillStarting()
-          if (!cur) return undefined
-          if (cur.batch.checkpoint.git.kind !== 'needs_base') return cur
-          const nextBatch: BatchRecord = {
-            ...cur.batch,
-            checkpoint: { ...cur.batch.checkpoint, git: { kind: 'open', origin } },
-          }
+    // Track the entire launch lifecycle as an assignment writer so cleanup waits before deleting lanes.
+    await this.trackWriter(assignmentId, async () => {
+      // Reserve a worker slot synchronously before any further await.
+      this.host.slots.reserve(sessionId, 'launch')
+      let movedToStarting = false
+      let accepted = false
+      let signal: AbortSignal | undefined
+      let createdLane: { batch: LaneBatch; turn: Turn } | undefined
+      try {
+        signal = this.turnSignalFor(assignmentId, sessionId)
+        const started = store.atomic(() => {
+          if (this.host.closing()) throw new Later('dsh-superagent is stopping')
+          if (this.host.paused()) throw new Later('Processing is paused')
+          signal!.throwIfAborted()
+          const snap = this.readLaunchableTurn(ticketId, assignmentId, batchId, turn)
+          if (!snap || snap === 'corrupt') return undefined
+          const { ticket, run, batch, turnIdx } = snap
+          const nextTurns = batch.checkpoint.turns.map((item, idx) =>
+            idx === turnIdx ? { ...item, phase: 'starting' as const } : item,
+          )
+          const nextBatch: BatchRecord = { ...batch, checkpoint: { ...batch.checkpoint, turns: nextTurns } }
           store.workflows.saveBatch(nextBatch, 'active')
-          store.workflows.save({ ...cur.run, error: null }, cur.run.revision)
-          this.enqueueNextQueuedSibling(cur.ticket.id, cur.run.assignmentId, nextBatch)
-          return { ticket: cur.ticket, run: { ...cur.run, revision: cur.run.revision + 1 }, batch: nextBatch }
+          store.workflows.save({ ...run, phase: aggregateRunPhase(nextTurns, null), error: null }, run.revision)
+          return { ticket, run, batch: nextBatch }
         })
-        if (!savedBase) return
-        snap = savedBase
-      } else {
-        // Workspace is prepared and baseline (if any) is already open; admit the next queued sibling to the tail of `launch`.
-        store.atomic(() => {
-          const cur = checkStillStarting()
-          if (cur) this.enqueueNextQueuedSibling(cur.ticket.id, cur.run.assignmentId, cur.batch)
-        })
-      }
+        if (!started) return
+        movedToStarting = true
 
-      // Resolve configured model candidates & select executor for this turn.
-      const node = snap.run.plan.definition.nodes.get(turn.step)!
-      const { step } = node
-      const identities = new Map<number, Identity>()
-      for (const [, report] of snap.run.state.completed) {
-        const prev = store.workflows.attempt(assignmentId, report.round)
-        if (prev?.binding) identities.set(report.round, prev.binding.identity)
-      }
-      const resolvedCandidates: { candidate: Candidate; selection: ModelSelection }[] = []
-      for (const item of snap.run.plan.candidates) {
-        signal.throwIfAborted()
-        const resolved = await until(resolveRoleModel(this.host.context, item.route), signal)
-        signal.throwIfAborted()
-        if (resolved === false) return
-        const selection = resolved
-        resolvedCandidates.push({
-          candidate: {
-            agent: item.agent,
-            route: {
-              provider: selection.provider,
-              model: selection.model,
-              ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+        const checkStillStarting = () => {
+          if (this.host.closing()) throw new Later('dsh-superagent is stopping')
+          if (this.host.paused()) throw new Later('Processing is paused')
+          signal!.throwIfAborted()
+          const t = store.tickets.get(ticketId)
+          const a = t && latestAssignment(t)
+          const r = store.workflows.get(assignmentId)
+          const b = store.workflows.activeBatch(assignmentId)
+          if (!t || !liveTicket(t) || a?.id !== assignmentId || a.state === 'ended' || !r || !isLivePhase(r.phase) || !b || b.id !== batchId) {
+            return undefined
+          }
+          if (r.deadline !== null && this.now() >= r.deadline) return undefined
+          if (b.checkpoint.dropRound !== null) return undefined
+          const tc = b.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
+          if (!tc || tc.phase !== 'starting') return undefined
+          return { ticket: t, run: r, batch: b }
+        }
+
+        // First turn establishes workspace directory (and Git baseline if managed) before admitting siblings.
+        const workspace = started.ticket.execution?.directory ?? ''
+        const workspaceExists = workspace ? await stat(workspace).then(() => true, () => false) : false
+        if (!workspaceExists) {
+          await this.host.prepareDirectory(started.ticket, signal)
+        }
+        let snap = checkStillStarting()
+        if (!snap) return
+
+        if (snap.batch.checkpoint.git.kind === 'needs_base') {
+          let origin: Baseline
+          try {
+            origin = await this.lanes.baseline(workspace, signal)
+          } catch (error) {
+            if (signal.aborted || this.host.closing()) return
+            if (error instanceof LaneError && (error.kind === 'baseline' || error.kind === 'owner' || error.kind === 'drift')) {
+              this.blockRun(ticketId, assignmentId, error.message, turn.round)
+              return
+            }
+            throw error
+          }
+          const savedBase = store.atomic(() => {
+            const cur = checkStillStarting()
+            if (!cur) return undefined
+            if (cur.batch.checkpoint.git.kind !== 'needs_base') return cur
+            const nextBatch: BatchRecord = {
+              ...cur.batch,
+              checkpoint: { ...cur.batch.checkpoint, git: { kind: 'open', origin } },
+            }
+            store.workflows.saveBatch(nextBatch, 'active')
+            store.workflows.save({ ...cur.run, error: null }, cur.run.revision)
+            this.enqueueNextQueuedSibling(cur.ticket.id, cur.run.assignmentId, nextBatch)
+            return { ticket: cur.ticket, run: { ...cur.run, revision: cur.run.revision + 1 }, batch: nextBatch }
+          })
+          if (!savedBase) return
+          snap = savedBase
+        } else {
+          // Workspace is prepared and baseline (if any) is already open; admit the next queued sibling to the tail of `launch`.
+          store.atomic(() => {
+            const cur = checkStillStarting()
+            if (cur) this.enqueueNextQueuedSibling(cur.ticket.id, cur.run.assignmentId, cur.batch)
+          })
+        }
+
+        // Resolve configured model candidates & select executor for this turn.
+        const node = snap.run.plan.definition.nodes.get(turn.step)!
+        const { step } = node
+        const identities = new Map<number, Identity>()
+        for (const [, report] of snap.run.state.completed) {
+          const prev = store.workflows.attempt(assignmentId, report.round)
+          if (prev?.binding) identities.set(report.round, prev.binding.identity)
+        }
+        const resolvedCandidates: { candidate: Candidate; selection: ModelSelection }[] = []
+        for (const item of snap.run.plan.candidates) {
+          signal.throwIfAborted()
+          const resolved = await until(resolveRoleModel(this.host.context, item.route), signal)
+          signal.throwIfAborted()
+          if (resolved === false) return
+          const selection = resolved
+          resolvedCandidates.push({
+            candidate: {
+              agent: item.agent,
+              route: {
+                provider: selection.provider,
+                model: selection.model,
+                ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+              },
+              hints: item.hints,
             },
-            hints: item.hints,
-          },
-          selection,
-        })
-      }
-      snap = checkStillStarting()
-      if (!snap) return
+            selection,
+          })
+        }
+        snap = checkStillStarting()
+        if (!snap) return
 
-      const picked = selectExecutor(step, snap.run.state.completed, identities, resolvedCandidates.map(entry => entry.candidate))
-      if (!picked.ok) {
-        const reason = picked.reason === 'missing_review'
-          ? `Workflow step "${step.id}" cannot run: review_of target "${picked.step}" has no completed executor identity.`
-          : picked.reason === 'no_independent_candidate'
-            ? `Workflow step "${step.id}" has no independent model candidate distinct from review_of [${step.options?.review_of?.join(', ') ?? ''}].`
-            : `Workflow step "${step.id}" has no configured model candidates.`
-        this.blockRun(ticketId, assignmentId, reason)
-        return
-      }
-      const resolvedSelection = resolvedCandidates.find(entry => entry.candidate === picked.candidate)!.selection
-
-      // Create isolated Git lane worktree for managed writable turns; read-only & legacy turns use ticket directory.
-      const managedWritable = batchUsesGit(snap.run.plan, snap.run.state.batch) && isWritableModelTurn(snap.run.plan, turn.step)
-      let stepCwd = workspace
-      if (managedWritable) {
-        if (snap.batch.checkpoint.git.kind !== 'open') {
-          this.blockRun(ticketId, assignmentId, `Workflow batch ${batchId} is missing an open Git baseline for writable turn "${turn.step}"#${turn.round}`)
+        const picked = selectExecutor(step, snap.run.state.completed, identities, resolvedCandidates.map(entry => entry.candidate))
+        if (!picked.ok) {
+          const reason = picked.reason === 'missing_review'
+            ? `Workflow step "${step.id}" cannot run: review_of target "${picked.step}" has no completed executor identity.`
+            : picked.reason === 'no_independent_candidate'
+              ? `Workflow step "${step.id}" has no independent model candidate distinct from review_of [${step.options?.review_of?.join(', ') ?? ''}].`
+              : `Workflow step "${step.id}" has no configured model candidates.`
+          this.blockRun(ticketId, assignmentId, reason, turn.round)
           return
         }
-        const laneBatch: LaneBatch = {
-          assignmentId,
-          firstRound: snap.batch.firstRound,
-          id: snap.batch.id,
-          origin: snap.batch.checkpoint.git.origin,
-        }
-        try {
-          stepCwd = await this.lanes.create(laneBatch, turn, signal)
-        } catch (error) {
-          if (signal.aborted || this.host.closing()) return
-          if (error instanceof LaneError && (error.kind === 'owner' || error.kind === 'baseline' || error.kind === 'drift')) {
-            this.blockRun(ticketId, assignmentId, error.message)
+        const resolvedSelection = resolvedCandidates.find(entry => entry.candidate === picked.candidate)!.selection
+
+        // Create isolated Git lane worktree for managed writable turns; read-only & legacy turns use ticket directory.
+        const managedWritable = batchUsesGit(snap.run.plan, snap.run.state.batch) && isWritableModelTurn(snap.run.plan, turn.step)
+        let stepCwd = workspace
+        if (managedWritable) {
+          if (snap.batch.checkpoint.git.kind !== 'open') {
+            this.blockRun(ticketId, assignmentId, `Workflow batch ${batchId} is missing an open Git baseline for writable turn "${turn.step}"#${turn.round}`, turn.round)
             return
           }
-          throw error
+          const laneBatch: LaneBatch = {
+            assignmentId,
+            firstRound: snap.batch.firstRound,
+            id: snap.batch.id,
+            origin: snap.batch.checkpoint.git.origin,
+          }
+          try {
+            stepCwd = await this.lanes.create(laneBatch, turn, signal)
+            createdLane = { batch: laneBatch, turn }
+          } catch (error) {
+            if (signal.aborted || this.host.closing()) return
+            if (error instanceof LaneError && (error.kind === 'owner' || error.kind === 'baseline' || error.kind === 'drift')) {
+              this.blockRun(ticketId, assignmentId, error.message, turn.round)
+              return
+            }
+            throw error
+          }
         }
-      }
-      snap = checkStillStarting()
-      if (!snap) return
+        snap = checkStillStarting()
+        if (!snap) return
 
-      const permission = effectivePermission(snap.run.plan.cap, step)
-      const binding: StepBinding = {
-        ticketId,
-        assignmentId,
-        step: turn.step,
-        round: turn.round,
-        sessionId,
-        identity: { agent: 'dsh', route: picked.candidate.route },
-        permission,
-      }
-
-      // Persist binding BEFORE `Sessions.ensure` so `agent/created`, preset narrowing, and ToolGuard find it by session_id.
-      const persisted = store.atomic(() => {
-        const cur = checkStillStarting()
-        if (!cur) return false
-        store.workflows.put({
+        const permission = effectivePermission(snap.run.plan.cap, step)
+        const binding: StepBinding = {
+          ticketId,
           assignmentId,
           step: turn.step,
           round: turn.round,
-          binding,
-          output: null,
-          decision: null,
-          review: 'none',
-          routed: false,
-          updatedAt: this.now(),
-        })
-        return true
-      })
-      if (!persisted) return
-
-      await this.host.sessions.ensure(sessionId, stepCwd, `${snap.ticket.title} [${step.name}]`, 'worker', {
-        binding,
-        resolvedModel: resolvedSelection,
-      })
-      snap = checkStillStarting()
-      if (!snap) return
-
-      const taskMessage = await this.buildStepMessage(snap.ticket, snap.run, turn.step, turn.round, signal)
-      snap = checkStillStarting()
-      if (!snap) return
-
-      // Transition turn `starting -> executing` immediately before prompting.
-      const movedExecuting = store.atomic(() => {
-        const cur = checkStillStarting()
-        if (!cur) return false
-        const nextTurns = cur.batch.checkpoint.turns.map(item =>
-          item.step === turn.step && item.round === turn.round ? { ...item, phase: 'executing' as const } : item,
-        )
-        const nextBatch: BatchRecord = { ...cur.batch, checkpoint: { ...cur.batch.checkpoint, turns: nextTurns } }
-        store.workflows.saveBatch(nextBatch, 'active')
-        store.workflows.save({ ...cur.run, phase: aggregateRunPhase(nextTurns, null), error: null }, cur.run.revision)
-        return true
-      })
-      if (!movedExecuting) return
-
-      const requestId = `wf:${assignmentId}:${turn.round}`
-      try {
-        await this.host.sessions.prompt(
           sessionId,
-          requestId,
-          taskMessage,
-          'queue',
-          () => {
-            if (this.host.closing()) throw new Later('dsh-superagent is stopping')
-            if (this.host.paused()) throw new Later('Processing is paused')
-            signal.throwIfAborted()
-            const t = store.tickets.get(ticketId)
-            const a = t && latestAssignment(t)
-            const r = store.workflows.get(assignmentId)
-            const b = store.workflows.activeBatch(assignmentId)
-            const tc = b?.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
-            if (!t || !liveTicket(t) || a?.id !== assignmentId || !r || !isLivePhase(r.phase) || !b || b.id !== batchId || b.checkpoint.dropRound !== null || tc?.phase !== 'executing') {
-              throw new Error('Workflow step authorization changed before delivery')
-            }
-            if (r.deadline !== null && this.now() >= r.deadline) {
-              throw new Error('Workflow run expired before delivery')
-            }
-          },
-          () => {
-            // Zero-gap handoff from `slots.reserve(sessionId, 'launch')` to `liveSlots`.
-            accepted = true
-            this.liveSlots.set(sessionId, binding)
-          },
-          signal,
-        )
-      } catch (error) {
-        if (accepted) {
-          // Do not treat a post-accept flush failure as unsent; the turn is already executing.
-          if (this.host.closing()) throw error
+          identity: { agent: 'dsh', route: picked.candidate.route },
+          permission,
+        }
+
+        // Persist binding BEFORE `Sessions.ensure` so `agent/created`, preset narrowing, and ToolGuard find it by session_id.
+        const persisted = store.atomic(() => {
+          const cur = checkStillStarting()
+          if (!cur) return false
+          store.workflows.put({
+            assignmentId,
+            step: turn.step,
+            round: turn.round,
+            binding,
+            output: null,
+            decision: null,
+            review: 'none',
+            routed: false,
+            updatedAt: this.now(),
+          })
+          return true
+        })
+        if (!persisted) return
+
+        await this.host.sessions.ensure(sessionId, stepCwd, `${snap.ticket.title} [${step.name}]`, 'worker', {
+          binding,
+          resolvedModel: resolvedSelection,
+        })
+        snap = checkStillStarting()
+        if (!snap) return
+
+        const taskMessage = await this.buildStepMessage(snap.ticket, snap.run, turn.step, turn.round, signal)
+        snap = checkStillStarting()
+        if (!snap) return
+
+        // Transition turn `starting -> executing` immediately before prompting.
+        const movedExecuting = store.atomic(() => {
+          const cur = checkStillStarting()
+          if (!cur) return false
+          const nextTurns = cur.batch.checkpoint.turns.map(item =>
+            item.step === turn.step && item.round === turn.round ? { ...item, phase: 'executing' as const } : item,
+          )
+          const nextBatch: BatchRecord = { ...cur.batch, checkpoint: { ...cur.batch.checkpoint, turns: nextTurns } }
+          store.workflows.saveBatch(nextBatch, 'active')
+          store.workflows.save({ ...cur.run, phase: aggregateRunPhase(nextTurns, null), error: null }, cur.run.revision)
+          return true
+        })
+        if (!movedExecuting) return
+
+        const requestId = `wf:${assignmentId}:${turn.round}`
+        try {
+          await this.host.sessions.prompt(
+            sessionId,
+            requestId,
+            taskMessage,
+            'queue',
+            () => {
+              if (this.host.closing()) throw new Later('dsh-superagent is stopping')
+              if (this.host.paused()) throw new Later('Processing is paused')
+              signal!.throwIfAborted()
+              const t = store.tickets.get(ticketId)
+              const a = t && latestAssignment(t)
+              const r = store.workflows.get(assignmentId)
+              const b = store.workflows.activeBatch(assignmentId)
+              const tc = b?.checkpoint.turns.find(item => item.step === turn.step && item.round === turn.round)
+              if (!t || !liveTicket(t) || a?.id !== assignmentId || !r || !isLivePhase(r.phase) || !b || b.id !== batchId || b.checkpoint.dropRound !== null || tc?.phase !== 'executing') {
+                throw new Error('Workflow step authorization changed before delivery')
+              }
+              if (r.deadline !== null && this.now() >= r.deadline) {
+                throw new Error('Workflow run expired before delivery')
+              }
+            },
+            () => {
+              // Zero-gap handoff from `slots.reserve(sessionId, 'launch')` to `liveSlots`.
+              accepted = true
+              this.liveSlots.set(sessionId, binding)
+            },
+            signal,
+          )
+        } catch (error) {
+          if (accepted) {
+            // Do not treat a post-accept flush failure as unsent; the turn is already executing.
+            if (this.host.closing()) throw error
+            return
+          }
+          if (this.host.closing() || error instanceof Later) {
+            this.revertTurnToQueued(assignmentId, batchId, turn)
+            throw error
+          }
+          if (signal.aborted) return
+          this.failRun(ticketId, assignmentId, `Failed to prompt step "${step.id}": ${error instanceof Error ? error.message : String(error)}`, turn.round)
           return
         }
+
+        // Deliver any inputs that accumulated while waiting now that a step is executing.
+        const latestTicket = store.tickets.get(ticketId)
+        if (latestTicket?.undelivered.length) {
+          this.host.effects.enqueue('workflow', assignmentId, { ticketId, assignmentId })
+        }
+      } catch (error) {
         if (this.host.closing() || error instanceof Later) {
-          this.revertTurnToQueued(assignmentId, batchId, turn)
+          if (movedToStarting && !accepted) this.revertTurnToQueued(assignmentId, batchId, turn)
           throw error
         }
-        if (signal.aborted) return
-        this.failRun(ticketId, assignmentId, `Failed to prompt step "${step.id}": ${error instanceof Error ? error.message : String(error)}`)
-        return
+        // Always check local `signal.aborted` (turnController may have already been removed by sibling cancellation).
+        if (signal?.aborted) return
+        const message = error instanceof Error ? error.message : String(error)
+        if (/Workflow step model mismatch|session sandbox permissions could not be confirmed narrow/.test(message) || (error instanceof LaneError && error.kind !== 'git')) {
+          this.blockRun(ticketId, assignmentId, message, turn.round)
+        } else {
+          this.failRun(ticketId, assignmentId, message, turn.round)
+        }
+      } finally {
+        if (createdLane && !accepted && !this.host.closing()) {
+          await this.lanes.removeTurn(createdLane.batch, createdLane.turn, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)).catch(() => {})
+        }
+        this.host.slots.free(sessionId)
+        this.host.effects.kick()
       }
-
-      // Deliver any inputs that accumulated while waiting now that a step is executing.
-      const latestTicket = store.tickets.get(ticketId)
-      if (latestTicket?.undelivered.length) {
-        this.host.effects.enqueue('workflow', assignmentId, { ticketId, assignmentId })
-      }
-    } catch (error) {
-      if (this.host.closing() || error instanceof Later) {
-        if (movedToStarting && !accepted) this.revertTurnToQueued(assignmentId, batchId, turn)
-        throw error
-      }
-      const sig = this.turnControllers.get(sessionId)?.signal ?? this.controllers.get(assignmentId)?.signal
-      if (sig?.aborted) return
-      const message = error instanceof Error ? error.message : String(error)
-      if (/Workflow step model mismatch/.test(message) || (error instanceof LaneError && error.kind !== 'git')) {
-        this.blockRun(ticketId, assignmentId, message)
-      } else {
-        this.failRun(ticketId, assignmentId, message)
-      }
-    } finally {
-      this.host.slots.free(sessionId)
-      this.host.effects.kick()
-    }
+    })
   }
 
   /** Immediately block a workflow run when a managed step attempts a write outside its allowed workspace/paths. */
@@ -963,6 +979,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       binding.ticketId,
       binding.assignmentId,
       `Step "${binding.step}" (round ${binding.round}) attempted to write disallowed path ${JSON.stringify(path)}.`,
+      binding.round,
     )
   }
 
@@ -1251,7 +1268,11 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   }
 
   /** Gracefully stop loaded `wf-*` sessions and await bounded publishers/tasks without converting live runs to business aborts. */
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    return this.shutdownPromise ??= this.doShutdown()
+  }
+
+  private async doShutdown(): Promise<void> {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     for (const controller of this.controllers.values()) controller.abort(new Error('dsh-superagent stopped'))
@@ -1260,7 +1281,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     this.turnControllers.clear()
 
     const sessionIds = this.host.store.workflows.allSessions()
-    const stopAll = async () => {
+    const stopSessionsAndTasks = async () => {
       await Promise.allSettled(sessionIds.map(async id => {
         const agent = this.host.context.agents.get(id as SessionId)
         if (agent) agent.cancel({ kind: 'user' }, { keepInbox: true })
@@ -1268,13 +1289,18 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (agent) await until(agent.whenIdle(), undefined, SHUTDOWN_STOP_MS)
       }))
       await Promise.allSettled([
-        ...this.publishers.values(),
         ...this.settlingTasks.values(),
         ...this.tasks,
         ...this.stopping.values(),
       ])
     }
-    await until(stopAll(), undefined, SHUTDOWN_STOP_MS)
+    const waitPublishers = async () => {
+      await Promise.allSettled([...this.publishers.values()])
+    }
+    await Promise.allSettled([
+      until(stopSessionsAndTasks(), undefined, SHUTDOWN_STOP_MS),
+      until(waitPublishers(), undefined, PUBLISH_TIMEOUT_MS + 5_000),
+    ])
     this.liveSlots.clear()
     this.consumedPrompts.clear()
   }
@@ -1709,10 +1735,17 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private startTurnSettling(ticketId: string, assignmentId: string, batchId: string, turn: TurnCheckpoint): void {
     const sessionId = workflowSessionId(assignmentId, turn.step, turn.round)
     if (this.settlingTasks.has(sessionId)) return
-    const task = this.settleSubmittedTurn(ticketId, assignmentId, batchId, { step: turn.step, round: turn.round })
+    const task = this.trackWriter(assignmentId, () =>
+      this.settleSubmittedTurn(ticketId, assignmentId, batchId, { step: turn.step, round: turn.round }),
+    )
       .catch(error => {
         if (this.host.closing() || error instanceof Later) return
-        this.failRun(ticketId, assignmentId, `Failed settling step "${turn.step}" (round ${turn.round}): ${error instanceof Error ? error.message : String(error)}`)
+        this.failRun(
+          ticketId,
+          assignmentId,
+          `Failed settling step "${turn.step}" (round ${turn.round}): ${error instanceof Error ? error.message : String(error)}`,
+          turn.round,
+        )
       })
       .finally(() => {
         if (this.settlingTasks.get(sessionId) === task) this.settlingTasks.delete(sessionId)
@@ -1739,6 +1772,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       throw error
     }
     if (!run || !batch || batch.id !== batchId) return
+    if (batch.checkpoint.dropRound !== null && batch.checkpoint.dropRound !== turn.round) return
     const tc = batch.checkpoint.turns.find(t => t.step === turn.step && t.round === turn.round)
     if (!tc || tc.phase !== 'submitted') return
     if (!attempt || !attempt.output) {
@@ -1754,19 +1788,34 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const settled = await until(agent.whenIdle(), signal, this.submittedWaitMs)
         if (this.host.closing()) throw new Later('dsh-superagent is stopping')
         if (signal.aborted) {
-          this.liveSlots.delete(sessionId)
-          this.host.effects.kick()
+          // Do not release `liveSlots` early while the agent may still be running; `cleanupSessions` or `agent/status` idle will release it.
           return
         }
         if (settled === false) {
           agent.cancel({ kind: 'user' }, { keepInbox: false })
-          await stopBackground(this.host.context, sessionId, 'Submitted step timed out waiting for idle', false).catch(() => {})
-          this.liveSlots.delete(sessionId)
-          this.host.effects.kick()
+          let cancelBgErr: unknown
+          const cancelBgOk = await until(
+            stopBackground(this.host.context, sessionId, 'Submitted step timed out waiting for idle', false)
+              .then(() => true, (err: unknown) => { cancelBgErr = err; return false }),
+            undefined,
+            SHUTDOWN_STOP_MS,
+          )
+          const idleAfterCancel = await until(agent.whenIdle(), undefined, SHUTDOWN_STOP_MS)
+          const postCancelAgent = this.host.context.agents.get(sessionId as SessionId)
+          if (idleAfterCancel !== false && (!postCancelAgent || postCancelAgent.status === 'idle') && cancelBgOk !== false && cancelBgErr === undefined) {
+            if (this.liveSlots.delete(sessionId)) this.host.effects.kick()
+          } else {
+            this.options.health?.set({
+              state: 'error',
+              detail: `Submitted step "${turn.step}" (round ${turn.round}) did not settle after cancel; keeping model slot held until quiet`,
+              at: new Date(this.now()).toISOString(),
+            })
+          }
           this.failRun(
             ticketId,
             assignmentId,
             `Submitted step "${turn.step}" (round ${turn.round}) did not become idle within ${this.submittedWaitMs}ms; inspect residual background tasks before retrying.`,
+            turn.round,
           )
           return
         }
@@ -1781,8 +1830,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       )
       if (this.host.closing()) throw new Later('dsh-superagent is stopping')
       if (signal.aborted) {
-        this.liveSlots.delete(sessionId)
-        this.host.effects.kick()
+        // Leave slot release to `cleanupSessions` or `agent/status` idle.
         return
       }
       if (bgStopped === false || bgError !== undefined) {
@@ -1790,21 +1838,20 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
           ? `Failed stopping background work for "${turn.step}" (round ${turn.round}): ${String(bgError)}`
           : `Submitted step "${turn.step}" (round ${turn.round}) timed out stopping residual background tasks; inspect workspace before retrying.`
         this.options.health?.set({ state: 'error', detail, at: new Date(this.now()).toISOString() })
-        this.liveSlots.delete(sessionId)
-        this.host.effects.kick()
-        this.failRun(ticketId, assignmentId, detail)
+        // Do not release `liveSlots` while background work may still be running; `failRun -> cleanupSessions` will release once truly quiet.
+        this.failRun(ticketId, assignmentId, detail, turn.round)
         return
       }
 
       // Re-verify agent stayed idle after background work stopped (a finishing job must not leave an active writer).
       const afterAgent = this.host.context.agents.get(sessionId as SessionId)
       if (afterAgent && afterAgent.status !== 'idle') {
-        this.liveSlots.delete(sessionId)
-        this.host.effects.kick()
+        // Agent is still running -> keep slot held until `failRun -> cleanupSessions` stops it and confirms idle.
         this.failRun(
           ticketId,
           assignmentId,
           `Submitted step "${turn.step}" (round ${turn.round}) resumed running after background cleanup; refusing to audit/publish.`,
+          turn.round,
         )
         return
       }
@@ -1821,7 +1868,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     let laneBatch: LaneBatch | undefined
     if (managedWritable) {
       if (batch.checkpoint.git.kind !== 'open') {
-        this.blockRun(ticketId, assignmentId, `Workflow batch ${batchId} lost its open Git baseline before auditing "${turn.step}"#${turn.round}`)
+        this.blockRun(ticketId, assignmentId, `Workflow batch ${batchId} lost its open Git baseline before auditing "${turn.step}"#${turn.round}`, turn.round)
         return
       }
       laneBatch = { assignmentId, firstRound: batch.firstRound, id: batch.id, origin: batch.checkpoint.git.origin }
@@ -1832,9 +1879,9 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         if (signal.aborted) return
         if (error instanceof LaneError) {
           if (error.kind === 'git') {
-            this.failRun(ticketId, assignmentId, error.message)
+            this.failRun(ticketId, assignmentId, error.message, turn.round)
           } else {
-            this.blockRun(ticketId, assignmentId, error.message)
+            this.blockRun(ticketId, assignmentId, error.message, turn.round)
           }
           return
         }
@@ -1953,15 +2000,30 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
   /** Integrate, publish (at most once with CAS & B/T observation), and atomically settle a fully-ready batch. */
   private async settleCompletedBatch(ticketId: string, assignmentId: string, batchId: string): Promise<void> {
-    if (this.publishers.has(ticketId)) {
-      await this.publishers.get(ticketId)
+    const existingOwn = this.publishers.get(assignmentId)
+    if (existingOwn) {
+      await existingOwn
       return
     }
-    const work = this.runBatchPublication(ticketId, assignmentId, batchId)
+    const existingTicketPub = this.ticketPublishers.get(ticketId)
+    if (existingTicketPub) {
+      await existingTicketPub.catch(() => {})
+      if (this.host.closing()) throw new Later('dsh-superagent is stopping')
+      // Re-check deduplication after awaiting an older assignment's publisher on the same ticket.
+      const afterWait = this.publishers.get(assignmentId)
+      if (afterWait) {
+        await afterWait
+        return
+      }
+    }
+    const work = this.trackWriter(assignmentId, () => this.runBatchPublication(ticketId, assignmentId, batchId))
       .finally(() => {
-        if (this.publishers.get(ticketId) === work) this.publishers.delete(ticketId)
+        if (this.publishers.get(assignmentId) === work) this.publishers.delete(assignmentId)
+        if (this.ticketPublishers.get(ticketId) === work) this.ticketPublishers.delete(ticketId)
+        this.wakeDeferredLaunches(ticketId)
       })
-    this.publishers.set(ticketId, work)
+    this.publishers.set(assignmentId, work)
+    this.ticketPublishers.set(ticketId, work)
     await work
   }
 
@@ -2150,6 +2212,8 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     // Always reconcile against actual ticket HEAD/index/working tree after publish attempt.
     const finalObs = await this.lanes.observe(laneBatch, targetOid, AbortSignal.timeout(CLEANUP_TIMEOUT_MS))
       .catch(err => ({ kind: 'diverged' as const, detail: `Failed observing ticket after publish: ${String(err)}`, paths: [] }))
+
+    if (this.host.closing()) return
 
     if (finalObs.kind === 'target') {
       // Git commit `targetOid` IS published cleanly on the ticket checkout!
@@ -2381,7 +2445,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     const ticketDir = ticket.execution?.directory ?? ''
     store.afterCommit(() => {
       this.releaseRun(run.assignmentId, `Step "${triggerAttempt.step}" reported dropped`)
-      this.trackStop(ticket.id, this.cleanupAfterStop(ticket.id, sessionIds, `Step "${triggerAttempt.step}" reported dropped`, closedBatch, ticketDir, false))
+      this.trackStop(ticket.id, this.cleanupAfterStop(ticket.id, run.assignmentId, sessionIds, `Step "${triggerAttempt.step}" reported dropped`, closedBatch, ticketDir, false))
     })
   }
 
@@ -2665,12 +2729,29 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
     if (interruptedExecuting.length > 0) {
       await this.cleanupSessions(store.workflows.sessions(assignmentId), 'dsh-superagent restarted', false)
-      const auditedSummary = batch.checkpoint.turns
+      const auditedTurns = batch.checkpoint.turns
         .filter(t => t.audit?.kind === 'commit')
-        .map(t => `${t.step}#${t.round}=${(t.audit as Extract<Audit, { kind: 'commit' }>).oid.slice(0, 12)}`)
+        .map(t => ({ step: t.step, round: t.round, audit: t.audit! }))
+      let preservedInfo = ''
+      let resolution: 'discarded' | 'inspect' = 'discarded'
+      if (laneBatch && auditedTurns.length > 0 && this.lanes.preserveRecoveryRefs) {
+        try {
+          const preserved = await this.lanes.preserveRecoveryRefs(laneBatch, auditedTurns, AbortSignal.timeout(CLEANUP_TIMEOUT_MS))
+          if (preserved.length > 0) {
+            preservedInfo = ` (recovery refs: ${preserved.map(p => `${p.ref}=${p.oid.slice(0, 12)}`).join(', ')})`
+          }
+        } catch {
+          // Could not copy to recovery namespace -> keep original batch intact in `inspect` so audited refs are never deleted!
+          resolution = 'inspect'
+          preservedInfo = ` (audited snapshots kept in inspect: ${auditedTurns.map(t => `${t.step}#${t.round}=${(t.audit as Extract<Audit, { kind: 'commit' }>).oid.slice(0, 12)}`).join(', ')})`
+        }
+      } else if (auditedTurns.length > 0) {
+        resolution = 'inspect'
+        preservedInfo = ` (audited snapshots kept in inspect: ${auditedTurns.map(t => `${t.step}#${t.round}=${(t.audit as Extract<Audit, { kind: 'commit' }>).oid.slice(0, 12)}`).join(', ')})`
+      }
       const names = interruptedExecuting.map(t => `"${t.step}" (round ${t.round})`).join(', ')
-      const reason = `Workflow step ${names} was interrupted during execution; inspect the workspace and external changes${auditedSummary.length ? ` (audited snapshots: ${auditedSummary.join(', ')})` : ''}, then retry explicitly.`
-      this.failRun(ticket.id, assignmentId, reason)
+      const reason = `Workflow step ${names} was interrupted during execution; inspect the workspace and external changes${preservedInfo}, then retry explicitly.`
+      this.terminateRun(ticket.id, assignmentId, 'failed', resolution, reason)
       return
     }
 
@@ -2830,20 +2911,20 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       return true
     })
     if (expired) {
-      this.trackStop(ticketId, this.cleanupAfterStop(ticketId, sessionIds, 'Workflow max_minutes expired', closedBatch, ticketDir, false))
+      this.trackStop(ticketId, this.cleanupAfterStop(ticketId, assignmentId, sessionIds, 'Workflow max_minutes expired', closedBatch, ticketDir, false))
     }
   }
 
-  private blockRun(ticketId: string, assignmentId: string, reason: string): void {
-    this.terminateRun(ticketId, assignmentId, 'blocked', 'discarded', reason)
+  private blockRun(ticketId: string, assignmentId: string, reason: string, sourceRound?: number): void {
+    this.terminateRun(ticketId, assignmentId, 'blocked', 'discarded', reason, sourceRound)
   }
 
-  private blockRunForInspect(ticketId: string, assignmentId: string, reason: string): void {
-    this.terminateRun(ticketId, assignmentId, 'blocked', 'inspect', reason)
+  private blockRunForInspect(ticketId: string, assignmentId: string, reason: string, sourceRound?: number): void {
+    this.terminateRun(ticketId, assignmentId, 'blocked', 'inspect', reason, sourceRound)
   }
 
-  private failRun(ticketId: string, assignmentId: string, reason: string): void {
-    this.terminateRun(ticketId, assignmentId, 'failed', 'discarded', reason)
+  private failRun(ticketId: string, assignmentId: string, reason: string, sourceRound?: number): void {
+    this.terminateRun(ticketId, assignmentId, 'failed', 'discarded', reason, sourceRound)
   }
 
   /** Atomically transition a live run to `blocked` or `failed`, close its active batch, cancel sibling work, and clean up `afterCommit`. */
@@ -2853,6 +2934,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     phase: 'blocked' | 'failed',
     batchResolution: 'discarded' | 'inspect',
     reason: string,
+    sourceRound?: number,
   ): void {
     const { store } = this.host
     try {
@@ -2862,26 +2944,41 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
         const run = store.workflows.get(assignmentId)
         if (!ticket || !liveTicket(ticket) || latest?.id !== assignmentId || !run || !isLivePhase(run.phase)) return
         const activeBatch = store.workflows.activeBatch(assignmentId)
+        // A cancelling/failing sibling must never overwrite an already-frozen dropped batch.
+        if (activeBatch && activeBatch.checkpoint.dropRound !== null && sourceRound !== activeBatch.checkpoint.dropRound) {
+          return
+        }
+        let finalReason = reason
+        if (activeBatch && batchResolution === 'discarded' && !reason.includes('refs/dsh-superagent/recovery/')) {
+          const audited = activeBatch.checkpoint.turns.filter(t => t.audit?.kind === 'commit')
+          if (audited.length > 0) {
+            const refsNote = audited
+              .map(t => `refs/dsh-superagent/recovery/${activeBatch.id}/turn-${t.round}=${(t.audit as Extract<Audit, { kind: 'commit' }>).oid.slice(0, 12)}`)
+              .join(', ')
+            finalReason = `${reason} (recovery refs: ${refsNote})`
+          }
+        }
         const closedBatch = activeBatch ? { ...activeBatch, resolution: batchResolution } : undefined
         if (closedBatch) {
           store.workflows.saveBatch(closedBatch, 'active')
         }
-        store.workflows.save({ ...run, phase, error: reason }, run.revision)
+        store.workflows.save({ ...run, phase, error: finalReason }, run.revision)
         this.host.effects.cancel('workflow', assignmentId)
         this.cancelAssignmentLaunches(assignmentId)
-        const updated = this.host.engine.report(ticketId, { state: phase, summary: reason, question: null })
+        const updated = this.host.engine.report(ticketId, { state: phase, summary: finalReason, question: null })
         const firstRound = activeBatch?.firstRound ?? run.state.batch[0]?.round ?? run.revision
-        this.host.sessions.relay(`wf:${assignmentId}:${firstRound}:${phase}`, resultRelay(updated, phase, reason).text)
+        this.host.sessions.relay(`wf:${assignmentId}:${firstRound}:${phase}`, resultRelay(updated, phase, finalReason).text)
         const sessionIds = store.workflows.sessions(assignmentId)
         const ticketDir = ticket.execution?.directory ?? ''
         store.afterCommit(() => {
-          this.releaseRun(assignmentId, reason)
+          this.releaseRun(assignmentId, finalReason)
           this.trackStop(
             ticketId,
             this.cleanupAfterStop(
               ticketId,
+              assignmentId,
               sessionIds,
-              reason,
+              finalReason,
               batchResolution === 'discarded' ? closedBatch : undefined,
               ticketDir,
               false,
@@ -2976,6 +3073,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       binding.ticketId,
       binding.assignmentId,
       `Step "${binding.step}" (round ${binding.round}) ended its turn without calling report_step; natural language output cannot substitute for a step report.`,
+      binding.round,
     )
   }
 
@@ -2996,7 +3094,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     if (!tc || tc.phase !== 'executing') return
     const attempt = store.workflows.attempt(binding.assignmentId, binding.round)
     if (!attempt || attempt.output !== null) return
-    this.failRun(binding.ticketId, binding.assignmentId, `Step "${binding.step}" failed: ${String(error)}`)
+    this.failRun(binding.ticketId, binding.assignmentId, `Step "${binding.step}" failed: ${String(error)}`, binding.round)
   }
 
   private onStepDisposed(binding: StepBinding): void {
@@ -3016,13 +3114,7 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     if (!tc || tc.phase !== 'executing') return
     const attempt = store.workflows.attempt(binding.assignmentId, binding.round)
     if (!attempt || attempt.output !== null) return
-    // Wait: if the session was simply disposed by `agent/disposed` test without calling report_step, fail only if it was actually executing and not stopped.
-    // Note: an existing Phase 2 test disposes a running wf-* agent to verify slot release without expecting failRun; check whether it was disposed while live.
-    // Wait — let's check Phase 2 test `tests/workflow-executor.spec.ts` line 830!
-    // In Phase 2, `agent/disposed` ONLY deleted `liveTurns` and did NOT call `failRun` unless needed — wait, Section 4 item 5 says:
-    // "`agent/disposed` 立即移除失效 agent 的占用，若仍有背景工作单独保留至停稳；未交卷的意外销毁走失败路径。"
-    // Let's check `tests/workflow-executor.spec.ts` line 825-845 later to verify whether that test expects `activeCount() === 0` (which is true either way!).
-    this.failRun(binding.ticketId, binding.assignmentId, `Step "${binding.step}" (round ${binding.round}) session was disposed before calling report_step.`)
+    this.failRun(binding.ticketId, binding.assignmentId, `Step "${binding.step}" (round ${binding.round}) session was disposed before calling report_step.`, binding.round)
   }
 
   private async buildStepMessage(ticket: Ticket, run: Run, stepId: string, round: number, signal: AbortSignal): Promise<string> {
@@ -3271,17 +3363,33 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
 
   private async cleanupAfterStop(
     ticketId: string,
+    assignmentId: string,
     sessionIds: readonly string[],
     reason: string,
     closedBatch: BatchRecord | undefined,
     ticketDir: string,
     waitPublisher: boolean,
   ): Promise<void> {
-    if (waitPublisher) {
-      const pub = this.publishers.get(ticketId)
-      if (pub) await pub.catch(() => {})
-    }
     await this.cleanupSessions(sessionIds, reason, false)
+    // Always await any in-flight publisher AND active lane writers (launch/create, seal, integrate) before deleting lanes.
+    let writersSettled = true
+    const pub = this.publishers.get(assignmentId) ?? this.ticketPublishers.get(ticketId)
+    if (pub) {
+      const pubTimeout = waitPublisher ? PUBLISH_TIMEOUT_MS + 5_000 : SHUTDOWN_STOP_MS
+      const settledPub = await until(pub.catch(() => {}), undefined, pubTimeout)
+      if (settledPub === false) writersSettled = false
+    }
+    const writers = this.assignmentWriters.get(assignmentId)
+    if (writers && writers.size > 0) {
+      const settledWriters = await until(Promise.allSettled([...writers]), undefined, SHUTDOWN_STOP_MS)
+      if (settledWriters === false) writersSettled = false
+    }
+    if (!writersSettled) {
+      if (closedBatch) {
+        this.reportCleanupHealth(closedBatch.id, `Deferred cleanup for batch ${closedBatch.id}: active lane writers did not settle within timeout`)
+      }
+      return
+    }
     if (closedBatch && closedBatch.cleanupPending) {
       await this.cleanupBatchRecord(closedBatch, ticketDir)
     }
@@ -3290,6 +3398,28 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
   private async cleanupBatchRecord(record: BatchRecord, ticketDir: string): Promise<void> {
     if (!record.cleanupPending || record.resolution === 'active' || record.resolution === 'inspect') return
     try {
+      // Preserve valid audited commits under `refs/dsh-superagent/recovery/` before deleting temp workflow refs on failed/blocked runs.
+      if (
+        record.resolution === 'discarded'
+        && (record.checkpoint.git.kind === 'open' || record.checkpoint.git.kind === 'prepared' || record.checkpoint.git.kind === 'publishing')
+        && this.lanes.preserveRecoveryRefs
+      ) {
+        const phase = this.safeRunPhase(record.assignmentId)
+        if (phase === 'failed' || phase === 'blocked') {
+          const audited = record.checkpoint.turns
+            .filter(t => t.audit?.kind === 'commit')
+            .map(t => ({ step: t.step, round: t.round, audit: t.audit! }))
+          if (audited.length > 0) {
+            const laneBatch: LaneBatch = {
+              assignmentId: record.assignmentId,
+              firstRound: record.firstRound,
+              id: record.id,
+              origin: record.checkpoint.git.origin,
+            }
+            await this.lanes.preserveRecoveryRefs(laneBatch, audited, AbortSignal.timeout(CLEANUP_TIMEOUT_MS))
+          }
+        }
+      }
       await this.lanes.cleanup(record, ticketDir, AbortSignal.timeout(CLEANUP_TIMEOUT_MS))
       if (!this.host.closing()) {
         this.host.store.workflows.cleaned({
@@ -3300,6 +3430,15 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
       }
     } catch (error) {
       this.reportCleanupHealth(record.id, `Cleanup failed for batch ${record.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private safeRunPhase(assignmentId: string): RunPhase | undefined {
+    try {
+      const row = this.host.store.db.prepare('SELECT phase FROM workflow_runs WHERE assignment_id = ?').get(assignmentId)
+      return row ? String(row.phase) as RunPhase : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -3343,16 +3482,50 @@ export class WorkflowExecutor implements Executor, WorkflowPort {
     if (freed) this.host.effects.kick()
   }
 
+  private trackWriter<T>(assignmentId: string, fn: () => Promise<T>): Promise<T> {
+    let set = this.assignmentWriters.get(assignmentId)
+    if (!set) {
+      set = new Set()
+      this.assignmentWriters.set(assignmentId, set)
+    }
+    const work = fn()
+    const tracked: Promise<void> = work.then(() => {}, () => {}).finally(() => {
+      const current = this.assignmentWriters.get(assignmentId)
+      if (!current) return
+      current.delete(tracked)
+      if (current.size === 0) this.assignmentWriters.delete(assignmentId)
+    })
+    set.add(tracked)
+    return work
+  }
+
+  private hasActiveStoppingOrPublisher(ticketId: string): boolean {
+    return this.stopping.has(ticketId) || this.ticketPublishers.has(ticketId)
+  }
+
+  private wakeDeferredLaunches(ticketId: string): void {
+    if (this.host.closing()) return
+    try {
+      this.host.store.db
+        .prepare("UPDATE effect SET due = 0 WHERE kind = 'launch' AND json_extract(value, '$.ticketId') = ?")
+        .run(ticketId)
+    } catch { /* ignore if closing */ }
+    this.host.effects.kick()
+  }
+
   private trackStop(ticketId: string, work: Promise<void>): void {
     const entry: Promise<void> = Promise.all([this.stopping.get(ticketId), work.catch(() => {})])
       .then(() => {})
-      .finally(() => { if (this.stopping.get(ticketId) === entry) this.stopping.delete(ticketId) })
+      .finally(() => {
+        if (this.stopping.get(ticketId) === entry) this.stopping.delete(ticketId)
+        this.wakeDeferredLaunches(ticketId)
+      })
     this.stopping.set(ticketId, entry)
     void this.trackTask(entry)
   }
 
   private async waitStopping(ticketId: string): Promise<void> {
-    const pub = this.publishers.get(ticketId)
+    const pub = this.ticketPublishers.get(ticketId)
     if (pub) await until(pub.catch(() => {}), this.host.lifetime)
     const pending = this.stopping.get(ticketId)
     if (pending) await until(pending, this.host.lifetime)

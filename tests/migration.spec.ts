@@ -681,20 +681,22 @@ it('rolls back atomically when schema 11→13 migration fails mid-DDL, leaving s
   check.close()
 })
 
-it('rolls back atomically when schema 12→13 migration fails mid-DDL, leaving schema at 12 with original rows intact', () => {
+it('rolls back atomically when schema 12→13 migration fails mid-DDL (after creating workflow_batches), leaving schema at 12 with no partial table', () => {
   const path = join(directory, 'v12-rollback.sqlite')
   schema12(path)
   const db = new DatabaseSync(path)
   const plan = JSON.stringify({ id: 'wf1', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
     definition: { format: 2, name: 'W', description: 'D', limits: { send_back: 3, parallel: 3 }, steps: [{ id: 's1', name: 'S1', prompt: 'P', mode: 'input', output: 'note', next: 'done' }] } })
   db.prepare('INSERT INTO workflow_bindings VALUES (?,?,?)').run('t1', 'wf1', plan)
-  // Pre-create conflicting index named `workflow_batches` so migrateTo13 fails mid-DDL.
-  db.exec('CREATE INDEX workflow_batches ON kv(key)')
+  // Pre-create conflicting view named `workflow_batch_active` so CREATE TABLE workflow_batches succeeds first,
+  // then CREATE UNIQUE INDEX IF NOT EXISTS workflow_batch_active fails mid-DDL — proving the transaction rolls back the table too!
+  db.exec('CREATE VIEW workflow_batch_active AS SELECT 1')
   db.close()
 
   expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 12: its migration to schema 13 failed: the workflow batch journal: /)
   const check = new DatabaseSync(path)
   expect(check.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '12' })
+  expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workflow_batches'").all()).toEqual([])
   expect(check.prepare('SELECT ticket_id, workflow_id FROM workflow_bindings').all()).toEqual([{ ticket_id: 't1', workflow_id: 'wf1' }])
   check.close()
 })

@@ -3,8 +3,8 @@
  * deterministic sequential trial integration, single-shot CAS publication, and ownership-verified cleanup.
  */
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
-import { existsSync, realpathSync } from 'node:fs'
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { lstatSync, existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
@@ -68,6 +68,7 @@ export interface GitLanes {
   observe(batch: LaneBatch, target: string, signal: AbortSignal): Promise<Observation>
   publish(batch: LaneBatch, target: string, signal: AbortSignal): Promise<void>
   removeTurn(batch: LaneBatch, turn: Turn, signal: AbortSignal): Promise<void>
+  preserveRecoveryRefs?(batch: LaneBatch, turns: readonly LaneResult[], signal: AbortSignal): Promise<readonly { turn: Turn; ref: string; oid: string }[]>
   cleanup(record: BatchRecord, directory: string, signal: AbortSignal): Promise<void>
 }
 
@@ -180,14 +181,19 @@ export function targetRefName(id: string): string {
   return `${batchRefPrefix(id)}target`
 }
 
-/** Verify whether `relPath` is a safe repository-relative POSIX path (never absolute, traversal, backslash, NUL, or `.git` metadata). */
+/** Private recovery ref preserving an audited turn commit separately from temporary lane refs. */
+export function recoveryRefName(id: string, round: number): string {
+  return `refs/dsh-superagent/recovery/${assertBatchId(id)}/turn-${assertRound(round)}`
+}
+
+/** Verify whether `relPath` is a safe repository-relative POSIX path (never absolute, traversal, backslash, NUL, or `.git` metadata in any case). */
 export function isSafeProjectPath(relPath: string): boolean {
   if (!relPath || relPath.startsWith('/') || relPath.endsWith('/') || relPath.includes('\\') || relPath.includes('\0')) {
     return false
   }
   const segments = relPath.split('/')
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg === '.git') return false
+    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') return false
   }
   return true
 }
@@ -472,12 +478,10 @@ function validateSymlinkTarget(relPath: string, linkTarget: string, allowed: rea
   return null
 }
 
-/** Build the concrete `GitLanes` implementation backed by `host.subprocess`. */
-export function gitLanes(host: LaneHost): GitLanes {
+/** Create a sanitized Git command runner sharing environment scrubbing, output caps, and process exit waits. */
+function createGitRunner(host: LaneHost) {
   const maxStdoutBytes = host.maxOutputBytes ?? DEFAULT_MAX_STDOUT_BYTES
-  const rootLocks = new Map<string, Promise<string>>()
-
-  async function execGit(args: readonly string[], opts: GitExecOptions): Promise<GitExecResult> {
+  return async function execGit(args: readonly string[], opts: GitExecOptions): Promise<GitExecResult> {
     const gitConfigPath = workerGitConfig(host.stateDir)
     const env: NodeJS.ProcessEnv = {
       ...Object.fromEntries(GIT_LOCATION.map(name => [name, undefined])),
@@ -538,6 +542,12 @@ export function gitLanes(host: LaneHost): GitLanes {
     }
     return { exitCode, signal, stdout: stdoutRes.value, stderr }
   }
+}
+
+/** Build the concrete `GitLanes` implementation backed by `host.subprocess`. */
+export function gitLanes(host: LaneHost): GitLanes {
+  const execGit = createGitRunner(host)
+  const rootLocks = new Map<string, Promise<string>>()
 
   async function inspectGitDir(directory: string, signal: AbortSignal): Promise<{
     root: string
@@ -705,10 +715,15 @@ export function gitLanes(host: LaneHost): GitLanes {
     return entries
   }
 
-  /** Verify a linked worktree at `dir` is detached and双向-owned by `commonDir` (both `.git` pointer and `commonDir/worktrees/<name>/gitdir`). */
-  async function verifyOwnedWorktree(dir: string, commonDir: string, signal: AbortSignal): Promise<{ gitDir: string; entry: WorktreeEntry }> {
+  /** Verify a linked worktree at `dir` is detached, non-symlink, strictly inside `expectedRoot`, and bidirectionally owned by `commonDir`. */
+  async function verifyOwnedWorktree(dir: string, expectedRoot: string, commonDir: string, signal: AbortSignal): Promise<{ gitDir: string; entry: WorktreeEntry }> {
+    await rejectSymlink(expectedRoot, 'workflow batch lane root')
+    await rejectSymlink(dir, 'lane worktree')
+    const canonRoot = await canonicalPath(expectedRoot)
     const canonDir = await canonicalPath(dir)
-    await rejectSymlink(canonDir, 'lane worktree')
+    if (!isSubpath(canonRoot, canonDir) || canonDir === canonRoot) {
+      throw new LaneError('owner', `Lane worktree ${canonDir} is outside owned batch root ${canonRoot}`)
+    }
     const dotGit = join(canonDir, '.git')
     await rejectSymlink(dotGit, 'lane .git file')
     const dotGitStat = await lstat(dotGit).catch(() => undefined)
@@ -742,11 +757,17 @@ export function gitLanes(host: LaneHost): GitLanes {
   }
 
   /** Remove one owned worktree directory or its exact stale admin entry if the directory was already removed from disk. */
-  async function removeOwnedWorktree(dir: string, commonDir: string, signal: AbortSignal): Promise<void> {
+  async function removeOwnedWorktree(dir: string, expectedRoot: string, commonDir: string, signal: AbortSignal): Promise<void> {
+    await rejectSymlink(expectedRoot, 'workflow batch lane root')
+    await rejectSymlink(dir, 'lane worktree')
+    const canonRoot = await canonicalPath(expectedRoot)
     const canonDir = await canonicalPath(dir)
+    if (!isSubpath(canonRoot, canonDir) || canonDir === canonRoot) {
+      throw new LaneError('owner', `Refusing to remove lane path ${canonDir} outside owned batch root ${canonRoot}`)
+    }
     const entries = await listWorktrees(commonDir, signal)
     const entry = entries.find(item => item.worktree === canonDir)
-    const dirExists = await pathExists(canonDir)
+    const dirExists = await pathExists(dir)
 
     if (!entry && !dirExists) return
     if (entry?.locked) {
@@ -755,7 +776,7 @@ export function gitLanes(host: LaneHost): GitLanes {
 
     if (entry && dirExists) {
       // Verify bidirectional ownership before invoking `git worktree remove --force`.
-      await verifyOwnedWorktree(canonDir, commonDir, signal)
+      await verifyOwnedWorktree(dir, expectedRoot, commonDir, signal)
       await execGit(['worktree', 'remove', '--force', '--', canonDir], { cwd: commonDir, signal })
       return
     }
@@ -782,9 +803,38 @@ export function gitLanes(host: LaneHost): GitLanes {
       return
     }
 
-    // Not registered in git worktree list, but directory exists inside our owned batch UUID root.
-    await rejectSymlink(canonDir, 'unregistered lane directory')
-    await rm(canonDir, { recursive: true, force: true })
+    // Not registered in git worktree list, but non-symlink directory exists strictly inside our owned batch UUID root.
+    await rejectSymlink(dir, 'unregistered lane directory')
+    await rm(dir, { recursive: true, force: true })
+  }
+
+  /** Verify whether `existingOid` has the exact same linear single-parent commit chain (trees + messages anchored at `base`) as `currentOid`. */
+  async function matchesIntegratedChain(cwd: string, base: string, existingOid: string, currentOid: string, signal: AbortSignal): Promise<boolean> {
+    if (existingOid === currentOid) return true
+    const inspectChain = async (tip: string): Promise<{ tree: string; subject: string }[] | null> => {
+      const anc = await execGit(['merge-base', '--is-ancestor', base, tip], { cwd, signal, allowNonZero: true })
+      if (anc.exitCode !== 0) return null
+      const revListRes = await execGit(['rev-list', '--reverse', `${base}..${tip}`], { cwd, signal, allowNonZero: true })
+      if (revListRes.exitCode !== 0) return null
+      const oids = decodeUtf8Strict(revListRes.stdout, 'rev-list').split('\n').filter(Boolean)
+      if (oids.length === 0) return null
+      const chain: { tree: string; subject: string }[] = []
+      let expectedParent = base
+      for (const oid of oids) {
+        const meta = await execGit(['show', '-s', '--format=%P%x00%T%x00%B', oid], { cwd, signal, allowNonZero: true })
+        if (meta.exitCode !== 0) return null
+        const parts = decodeUtf8Strict(meta.stdout, 'commit meta').split('\0')
+        if (parts.length < 3) return null
+        const parents = parts[0]!.trim().split(' ').filter(Boolean)
+        if (parents.length !== 1 || parents[0] !== expectedParent) return null
+        chain.push({ tree: parts[1]!.trim(), subject: parts.slice(2).join('\0').trim() })
+        expectedParent = oid
+      }
+      return chain
+    }
+    const [existingChain, currentChain] = await Promise.all([inspectChain(existingOid), inspectChain(currentOid)])
+    if (!existingChain || !currentChain || existingChain.length !== currentChain.length) return false
+    return existingChain.every((item, i) => item.tree === currentChain[i]!.tree && item.subject === currentChain[i]!.subject)
   }
 
   async function verifyOriginStillMatches(origin: Baseline, signal: AbortSignal, kind: 'owner' | 'drift'): Promise<{
@@ -849,7 +899,7 @@ export function gitLanes(host: LaneHost): GitLanes {
 
     async create(batch, turn, signal) {
       await verifyOriginStillMatches(batch.origin, signal, 'owner')
-      await ensureBatchRoot(batch)
+      const root = await ensureBatchRoot(batch)
       const laneDir = laneDirectory(host.stateDir, batch.id, turn.round)
       const entries = await listWorktrees(batch.origin.commonDir, signal)
       const registered = entries.find(item => item.worktree === laneDir)
@@ -859,7 +909,7 @@ export function gitLanes(host: LaneHost): GitLanes {
         if (!registered || !exists) {
           throw new LaneError('owner', `Partial or unregistered lane worktree detected at ${laneDir}`, [], turn)
         }
-        const { gitDir } = await verifyOwnedWorktree(laneDir, batch.origin.commonDir, signal)
+        const { gitDir } = await verifyOwnedWorktree(laneDir, root, batch.origin.commonDir, signal)
         await checkNoUnfinishedOps(gitDir, 'owner')
         const laneInfo = await inspectGitDir(laneDir, signal)
         if (laneInfo.commonDir !== batch.origin.commonDir || laneInfo.ref !== null) {
@@ -869,7 +919,7 @@ export function gitLanes(host: LaneHost): GitLanes {
       }
 
       await execGit(['worktree', 'add', '--detach', '--', laneDir, batch.origin.base], { cwd: batch.origin.root, signal })
-      await verifyOwnedWorktree(laneDir, batch.origin.commonDir, signal)
+      await verifyOwnedWorktree(laneDir, root, batch.origin.commonDir, signal)
       const createdInfo = await inspectGitDir(laneDir, signal)
       if (createdInfo.head !== batch.origin.base || createdInfo.ref !== null) {
         throw new LaneError('owner', `Newly created lane ${laneDir} HEAD ${createdInfo.head} does not match baseline ${batch.origin.base}`, [], turn)
@@ -884,8 +934,9 @@ export function gitLanes(host: LaneHost): GitLanes {
         commonDir: batch.origin.commonDir,
         root: batch.origin.root,
       })
+      const root = laneRootDirectory(host.stateDir, batch.id)
       const laneDir = laneDirectory(host.stateDir, batch.id, turn.round)
-      const { gitDir } = await verifyOwnedWorktree(laneDir, batch.origin.commonDir, signal)
+      const { gitDir } = await verifyOwnedWorktree(laneDir, root, batch.origin.commonDir, signal)
       await checkNoUnfinishedOps(gitDir, 'owner')
 
       const laneInfo = await inspectGitDir(laneDir, signal)
@@ -959,7 +1010,8 @@ export function gitLanes(host: LaneHost): GitLanes {
           continue
         }
         if (entry.newMode === '120000') {
-          const linkTarget = await readlink(join(laneDir, entry.path)).catch(() => '')
+          const blobRes = await execGit(['cat-file', 'blob', entry.newOid], { cwd: laneDir, signal })
+          const linkTarget = decodeUtf8Strict(blobRes.stdout, 'symlink blob')
           const symlinkProblem = validateSymlinkTarget(entry.path, linkTarget, allowed)
           if (symlinkProblem) modeViolations.push(symlinkProblem)
           continue
@@ -1077,9 +1129,10 @@ export function gitLanes(host: LaneHost): GitLanes {
         }
       }
 
+      const root = laneRootDirectory(host.stateDir, batch.id)
       const intDir = integrateDirectory(host.stateDir, batch.id)
       // Remove any leftover integrate worktree from an earlier interrupted trial.
-      await removeOwnedWorktree(intDir, batch.origin.commonDir, signal)
+      await removeOwnedWorktree(intDir, root, batch.origin.commonDir, signal)
       await execGit(['worktree', 'add', '--detach', '--', intDir, batch.origin.base], { cwd: batch.origin.root, signal })
 
       try {
@@ -1088,7 +1141,7 @@ export function gitLanes(host: LaneHost): GitLanes {
         const unionPaths = new Set<string>()
 
         for (const item of selected) {
-          const pick = await execGit(['cherry-pick', '--no-commit', item.audit.oid], { cwd: intDir, signal, allowNonZero: true })
+          const pick = await execGit(['cherry-pick', '--no-commit', '-X', 'no-renames', item.audit.oid], { cwd: intDir, signal, allowNonZero: true })
           if (pick.exitCode !== 0) {
             const [uDiff, uFiles] = await Promise.all([
               execGit(['diff', '--name-only', '--diff-filter=U', '-z'], { cwd: intDir, signal, allowNonZero: true }),
@@ -1168,14 +1221,18 @@ export function gitLanes(host: LaneHost): GitLanes {
         if (existingTarget.exitCode === 0) {
           const existingOid = decodeUtf8Strict(existingTarget.stdout, 'existing target ref').trim()
           if (existingOid !== currentOid) {
-            throw new LaneError('owner', `Conflicting target ref ${tRef} already points to ${existingOid} (expected ${currentOid})`)
+            const sameChain = await matchesIntegratedChain(batch.origin.root, batch.origin.base, existingOid, currentOid, signal)
+            if (!sameChain) {
+              throw new LaneError('owner', `Conflicting target ref ${tRef} already points to ${existingOid} (expected chain matching ${currentOid})`)
+            }
+            return existingOid
           }
         } else {
           await execGit(['update-ref', tRef, currentOid, ''], { cwd: batch.origin.root, signal })
         }
         return currentOid
       } finally {
-        await removeOwnedWorktree(intDir, batch.origin.commonDir, AbortSignal.timeout(10_000)).catch(() => {})
+        await removeOwnedWorktree(intDir, root, batch.origin.commonDir, AbortSignal.timeout(10_000)).catch(() => {})
       }
     },
 
@@ -1280,6 +1337,10 @@ export function gitLanes(host: LaneHost): GitLanes {
           )
         }
 
+        const refresh = await execGit(['update-index', '--refresh'], { cwd: batch.origin.root, signal, allowNonZero: true })
+        if (refresh.exitCode !== 0) {
+          throw new LaneError('drift', `Ticket index refresh detected working tree changes before publish: ${refresh.stderr || decodeUtf8Strict(refresh.stdout, 'update-index').trim()}`)
+        }
         await execGit(['read-tree', '-m', '-u', batch.origin.base, target], { cwd: batch.origin.root, signal })
         const staged = await cleanAtCommit(batch.origin.root, target, signal)
         if (!staged.clean) {
@@ -1323,11 +1384,37 @@ export function gitLanes(host: LaneHost): GitLanes {
         })
       }
       if (await pathExists(batch.origin.commonDir)) {
-        await removeOwnedWorktree(laneDir, batch.origin.commonDir, signal)
+        await removeOwnedWorktree(laneDir, root, batch.origin.commonDir, signal)
       } else if (await pathExists(root)) {
+        await rejectSymlink(root, 'workflow batch lane root')
         await rejectSymlink(laneDir, 'lane worktree')
         await rm(laneDir, { recursive: true, force: true })
       }
+    },
+
+    async preserveRecoveryRefs(batch, turns, signal) {
+      const preserved: { turn: Turn; ref: string; oid: string }[] = []
+      if (!await pathExists(batch.origin.commonDir)) return preserved
+      for (const item of turns) {
+        if (item.audit.kind !== 'commit') continue
+        const srcRef = turnRefName(batch.id, item.round)
+        const srcRes = await execGit(['rev-parse', '--verify', '--quiet', srcRef], { cwd: batch.origin.commonDir, signal, allowNonZero: true })
+        if (srcRes.exitCode !== 0 || decodeUtf8Strict(srcRes.stdout, 'source turn ref').trim() !== item.audit.oid) {
+          continue
+        }
+        const recRef = recoveryRefName(batch.id, item.round)
+        const existing = await execGit(['rev-parse', '--verify', '--quiet', recRef], { cwd: batch.origin.commonDir, signal, allowNonZero: true })
+        if (existing.exitCode === 0) {
+          const existingOid = decodeUtf8Strict(existing.stdout, 'existing recovery ref').trim()
+          if (existingOid !== item.audit.oid) {
+            throw new LaneError('owner', `Recovery ref ${recRef} already points to ${existingOid} (expected ${item.audit.oid})`, [], { step: item.step, round: item.round })
+          }
+        } else {
+          await execGit(['update-ref', recRef, item.audit.oid, ''], { cwd: batch.origin.commonDir, signal })
+        }
+        preserved.push({ turn: { step: item.step, round: item.round }, ref: recRef, oid: item.audit.oid })
+      }
+      return preserved
     },
 
     async cleanup(record, directory, signal) {
@@ -1368,8 +1455,9 @@ export function gitLanes(host: LaneHost): GitLanes {
       for (const round of rounds) {
         const laneDir = laneDirectory(host.stateDir, batchId, round)
         if (commonDir && await pathExists(commonDir)) {
-          await removeOwnedWorktree(laneDir, commonDir, signal)
+          await removeOwnedWorktree(laneDir, root, commonDir, signal)
         } else if (await pathExists(laneDir)) {
+          await rejectSymlink(root, 'workflow batch lane root')
           await rejectSymlink(laneDir, 'lane worktree')
           await rm(laneDir, { recursive: true, force: true })
         }
@@ -1377,8 +1465,9 @@ export function gitLanes(host: LaneHost): GitLanes {
 
       const intDir = integrateDirectory(host.stateDir, batchId)
       if (commonDir && await pathExists(commonDir)) {
-        await removeOwnedWorktree(intDir, commonDir, signal)
+        await removeOwnedWorktree(intDir, root, commonDir, signal)
       } else if (await pathExists(intDir)) {
+        await rejectSymlink(root, 'workflow batch lane root')
         await rejectSymlink(intDir, 'integrate worktree')
         await rm(intDir, { recursive: true, force: true })
       }
@@ -1390,19 +1479,29 @@ export function gitLanes(host: LaneHost): GitLanes {
         await rm(idxDir, { recursive: true, force: true })
       }
 
-      // Delete private refs owned by this batch UUID using expected-OID compare-and-delete.
+      // Delete private refs owned by this batch UUID using expected-OID compare-and-delete (failures throw so cleanup_pending stays 1).
       if (commonDir && await pathExists(commonDir)) {
+        const expectedRefs = new Map<string, string>()
+        for (const tc of record.checkpoint.turns) {
+          if (tc.audit?.kind === 'commit') {
+            expectedRefs.set(turnRefName(batchId, tc.round), tc.audit.oid)
+          }
+        }
+        if (gitPub.kind === 'prepared' || gitPub.kind === 'publishing') {
+          expectedRefs.set(targetRefName(batchId), gitPub.target)
+        }
         const prefix = batchRefPrefix(batchId).slice(0, -1)
-        const refList = await execGit(['for-each-ref', '--format=%(refname)%00%(objectname)', prefix], { cwd: commonDir, signal, allowNonZero: true })
-        if (refList.exitCode === 0 && refList.stdout.length > 0) {
+        const refList = await execGit(['for-each-ref', '--format=%(refname)%00%(objectname)', prefix], { cwd: commonDir, signal })
+        if (refList.stdout.length > 0) {
           const lines = decodeUtf8Strict(refList.stdout, 'for-each-ref').split('\n').filter(Boolean)
           for (const line of lines) {
             const sepIdx = line.indexOf('\0')
             if (sepIdx <= 0) continue
             const refName = line.slice(0, sepIdx)
-            const refOid = line.slice(sepIdx + 1)
+            const actualOid = line.slice(sepIdx + 1)
             if (!refName.startsWith(batchRefPrefix(batchId))) continue
-            await execGit(['update-ref', '-d', refName, refOid], { cwd: commonDir, signal, allowNonZero: true })
+            const expectedOid = expectedRefs.get(refName) ?? actualOid
+            await execGit(['update-ref', '-d', refName, expectedOid], { cwd: commonDir, signal })
           }
         }
       }
@@ -1438,30 +1537,13 @@ export async function verifyTurnRefAudit(
   allowed: readonly string[] | undefined,
   signal: AbortSignal,
 ): Promise<void> {
-  const gitConfigPath = workerGitConfig(host.stateDir)
+  const execGit = createGitRunner(host)
   const run = async (args: readonly string[], allowNonZero = false) => {
-    const handle = host.subprocess.spawn({
-      argv: ['git', ...GIT_SAFE_CONFIG, ...args],
-      cwd: batch.origin.commonDir,
-      graceMs: 2000,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_GIT_TIMEOUT_MS)]),
-      env: {
-        ...Object.fromEntries(GIT_LOCATION.map(name => [name, undefined])),
-        GIT_CONFIG_GLOBAL: existsSync(gitConfigPath) ? gitConfigPath : '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_ASKPASS: '',
-      },
-      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
-    })
-    const [stdout, done] = await Promise.all([
-      readStreamBounded(handle.stdout, host.maxOutputBytes ?? DEFAULT_MAX_STDOUT_BYTES, () => { handle.terminate() }),
-      handle.done,
-    ])
-    if (!allowNonZero && done.exitCode !== 0) {
-      throw new LaneError('owner', `git ${args[0] ?? ''} failed verifying ref: ${handle.collected.stderr?.readFrom(0).text.trim() ?? ''}`, [], turn)
+    try {
+      return await execGit(args, { cwd: batch.origin.commonDir, signal, allowNonZero })
+    } catch (error) {
+      throw new LaneError('owner', error instanceof Error ? error.message : String(error), [], turn, { cause: error })
     }
-    return { exitCode: done.exitCode, stdout }
   }
   const ref = turnRefName(batch.id, turn.round)
   const refRes = await run(['rev-parse', '--verify', '--quiet', ref], true)
@@ -1484,6 +1566,10 @@ export async function verifyTurnRefAudit(
   for (const e of entries) {
     if (e.oldMode === '160000' || e.newMode === '160000' || !isSafeProjectPath(e.path)) {
       bad.push(e.path)
+    } else if (e.newMode === '120000') {
+      const blobRes = await run(['cat-file', 'blob', e.newOid])
+      const linkTarget = decodeUtf8Strict(blobRes.stdout, 'verify symlink blob')
+      if (validateSymlinkTarget(e.path, linkTarget, allowed)) bad.push(e.path)
     } else if (allowed && allowed.length > 0 && !matchesAllowedPath(e.path, allowed)) {
       bad.push(e.path)
     }
@@ -1501,7 +1587,7 @@ export async function listUnownedLaneDirectories(stateDir: string, knownBatchIds
   return entries.filter(name => !knownBatchIds.has(name)).map(name => join(base, name))
 }
 
-/** Resolve whether `filePath` (absolute or relative to `cwd`) stays inside `cwd` without symlink traversal or `.git` access, and return its repo-relative POSIX path or an error reason. */
+/** Resolve whether `filePath` (absolute or relative to `cwd`) stays inside `cwd` without symlink traversal (including dangling symlinks) or `.git` access, and return its repo-relative POSIX path or an error reason. */
 export function resolveGuardedWritePath(
   cwd: string,
   filePath: string,
@@ -1510,47 +1596,93 @@ export function resolveGuardedWritePath(
   if (!filePath || filePath.includes('\0') || filePath.includes('\\')) {
     return { ok: false, reason: `Write target path ${JSON.stringify(filePath)} is invalid`, violationPath: filePath }
   }
+  const rawCwd = resolve(cwd)
   let realCwd: string
   try {
-    realCwd = realpathSync(resolve(cwd))
+    realCwd = realpathSync(rawCwd)
   } catch {
     return { ok: false, reason: `Step workspace ${cwd} is unavailable` }
   }
-  const resolved = isAbsolute(filePath) ? resolve(filePath) : resolve(realCwd, filePath)
-  // Walk existing ancestors to detect symlink escapes before the target file even exists.
-  const segments = relative(realCwd, resolved).split(sep)
-  if (segments.length === 0 || segments[0] === '' || segments[0] === '..' || isAbsolute(relative(realCwd, resolved))) {
-    // Also check if `resolved` realpath equals something inside `realCwd` (e.g. macOS /var vs /private/var on absolute paths).
-    const canonResolved = canonicalSync(resolved)
-    const relFromCanon = relative(realCwd, canonResolved)
-    if (!relFromCanon || relFromCanon === '.' || relFromCanon.startsWith('..') || isAbsolute(relFromCanon)) {
-      return { ok: false, reason: `Write target ${JSON.stringify(filePath)} escapes step workspace`, violationPath: filePath }
+
+  // Convert `filePath` into raw path segments relative to `realCwd` without pre-collapsing symlinks inside the workspace.
+  let rawSegments: string[]
+  if (isAbsolute(filePath)) {
+    const cleaned = filePath.replace(/\/+$/, '')
+    const matchesPrefix = (prefix: string): string | undefined => {
+      if (cleaned === prefix) return ''
+      if (cleaned.startsWith(`${prefix}/`)) return cleaned.slice(prefix.length + 1)
+      return undefined
     }
-    return checkCanonWrite(realCwd, canonResolved, allowed)
+    const stripped = matchesPrefix(realCwd) ?? matchesPrefix(rawCwd)
+    if (stripped !== undefined) {
+      rawSegments = stripped.split('/')
+    } else {
+      // Handle macOS-style symlinked parent prefixes (e.g. `/var/...` vs `/private/var/...`) only if the canonical path lands inside `realCwd`.
+      const absResolved = resolve(filePath)
+      const canonResolved = canonicalSync(absResolved)
+      const relCanon = relative(realCwd, canonResolved)
+      if (!relCanon || relCanon === '.' || relCanon.startsWith('..') || isAbsolute(relCanon)) {
+        return { ok: false, reason: `Write target ${JSON.stringify(filePath)} escapes step workspace`, violationPath: filePath }
+      }
+      rawSegments = relCanon.split(sep)
+    }
+  } else {
+    rawSegments = filePath.split('/')
   }
-  // Check every existing prefix under `realCwd` for symlinks escaping `realCwd`.
+
+  // Walk every component from `realCwd`, inspecting each existing entry with `lstatSync` to catch both live and dangling symlinks.
   let cur = realCwd
-  for (const part of segments) {
-    if (!part || part === '.' || part === '..' || part === '.git') {
-      return { ok: false, reason: `Write target ${JSON.stringify(filePath)} references forbidden path segment`, violationPath: filePath }
+  let missingPrefix = false
+  for (const part of rawSegments) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      const parent = dirname(cur)
+      const relParent = relative(realCwd, parent)
+      if (relParent.startsWith('..') || isAbsolute(relParent)) {
+        return { ok: false, reason: `Write target ${JSON.stringify(filePath)} escapes step workspace`, violationPath: filePath }
+      }
+      cur = parent
+      if (missingPrefix) {
+        try {
+          lstatSync(cur)
+          missingPrefix = false
+        } catch { /* still missing */ }
+      }
+      continue
+    }
+    if (part.toLowerCase() === '.git') {
+      return { ok: false, reason: `Write target ${JSON.stringify(filePath)} references forbidden .git segment`, violationPath: filePath }
     }
     cur = join(cur, part)
+    if (missingPrefix) continue
+    let st
     try {
-      const realStep = realpathSync(cur)
-      const relReal = relative(realCwd, realStep)
-      if (!relReal || relReal.startsWith('..') || isAbsolute(relReal)) {
+      st = lstatSync(cur)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        missingPrefix = true
+        continue
+      }
+      return { ok: false, reason: `Write target ${JSON.stringify(filePath)} could not be inspected`, violationPath: filePath }
+    }
+    if (st.isSymbolicLink()) {
+      let realTarget: string
+      try {
+        realTarget = realpathSync(cur)
+      } catch {
+        return { ok: false, reason: `Write target ${JSON.stringify(filePath)} traverses dangling or unresolvable symlink`, violationPath: filePath }
+      }
+      const relReal = relative(realCwd, realTarget)
+      if (!relReal || relReal === '.' || relReal.startsWith('..') || isAbsolute(relReal)) {
         return { ok: false, reason: `Write target ${JSON.stringify(filePath)} traverses symlink outside workspace`, violationPath: filePath }
       }
-      if (relReal.split(sep).includes('.git')) {
+      if (relReal.split(sep).some(seg => seg.toLowerCase() === '.git')) {
         return { ok: false, reason: `Write target ${JSON.stringify(filePath)} traverses into .git`, violationPath: filePath }
       }
-    } catch {
-      // Non-existent suffix; no further symlink possible below this point.
-      break
+      cur = realTarget
     }
   }
-  const canonFinal = canonicalSync(resolved)
-  return checkCanonWrite(realCwd, canonFinal, allowed)
+  return checkCanonWrite(realCwd, cur, allowed)
 }
 
 function checkCanonWrite(

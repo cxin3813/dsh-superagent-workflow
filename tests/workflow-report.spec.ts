@@ -1,4 +1,5 @@
 /** Workflow wire-state serialization, `report_step` validation, per-step model selection/isolation, and tool permission guards. */
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,10 @@ import {
   encode,
   loadWorkflowCatalog,
   serializePlan,
+  validateActiveBatch,
+  type Attempt,
+  type BatchRecord,
+  type Run,
 } from '../src/executor/workflow/contracts.ts'
 import { advance, begin } from '../src/workflow/router.ts'
 import { parseWorkflowYaml } from '../src/workflow/schema.ts'
@@ -526,7 +531,11 @@ describe('report_step validation, model selection, and permission guards', () =>
     ctx.reflect.provide('agents', agents)
     ctx.reflect.provide('llm', { resolveCallConfig: vi.fn(async (v: unknown) => v) })
     ctx.reflect.provide('sessionPersistence', persistence)
-    ctx.reflect.provide('permissionPresets', { set: permissionSet })
+    ctx.reflect.provide('permissionPresets', {
+      current: () => 'workspace-write',
+      resolve: (name: string) => ({ sandbox: name, approval: 'never' }),
+      set: permissionSet,
+    })
     ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
     const scopedParent = await new Promise<Context>(resolve => { ctx.inject(['systemPrompt', 'tools'], child => { resolve(child) }) })
     ctx.reflect.provide('sessionController', {
@@ -634,6 +643,214 @@ describe('report_step validation, model selection, and permission guards', () =>
       expect((await exec(roAgent, 'bash')).isError).toBe(true)
     } finally {
       sessions.dispose()
+      store.close()
+    }
+  })
+
+  it('rejects unknown wf-* before sessionController.create and fails closed when permissionPresets lacks current()', async () => {
+    const dir = tempDir('wf-m8-guard-')
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const board = new HealthBoard()
+    const effects = new Effects(store, board)
+    const prompts = new Prompts(store, () => 100_000, () => undefined, () => false)
+    const agents = new Map<string, Agent>()
+    const createSpy = vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => {
+      const rawSession = Session.create(SessionId(sessionId))
+      const session = Object.assign(Object.create(Object.getPrototypeOf(rawSession)), rawSession, {
+        header: { ...rawSession.header, cwd: workspaceId },
+      })
+      const agent = { id: rawSession.id, session, status: 'running' as const } as unknown as Agent
+      Object.assign(agent, { ctx: createScope(scopedParent, agent).ctx })
+      agents.set(sessionId, agent)
+    })
+    ctx.reflect.provide('agents', agents)
+    ctx.reflect.provide('llm', { resolveCallConfig: vi.fn(async (v: unknown) => v) })
+    ctx.reflect.provide('sessionPersistence', { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) })
+    // permissionPresets service exists WITHOUT `current()` -> must fail closed ('unknown') for accept-edits!
+    ctx.reflect.provide('permissionPresets', { set: vi.fn() })
+    ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+    const scopedParent = await new Promise<Context>(resolve => { ctx.inject(['systemPrompt', 'tools'], child => { resolve(child) }) })
+    ctx.reflect.provide('sessionController', {
+      create: createSpy,
+      resolveAgent: vi.fn(async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }),
+      rename: vi.fn(async () => {}),
+    })
+
+    const sessions = new Sessions({
+      context: ctx, store, prompts, effects, health: board.claim('models'), masterId: 'master-1',
+      lifetime: new AbortController().signal, closing: () => false, environment: () => [],
+      tools: () => [],
+    })
+
+    try {
+      // Unknown wf-* MUST reject BEFORE sessionController.create is ever called (no orphan session).
+      await expect(sessions.ensure('wf-unknown-orphan', dir, 'Unknown', 'worker')).rejects.toThrow(/Unknown workflow session/)
+      expect(createSpy).not.toHaveBeenCalled()
+
+      // Known accept-edits binding under permissionPresets without current() -> ensure() throws before prompt!
+      const plan = compile({
+        id: 'fail-closed-wf',
+        source: 'feishu',
+        cap: 'accept-edits',
+        candidates: [{ agent: 'dsh', route: { provider: 'p1', model: 'm1' }, hints: [] }],
+        yaml: BRANCH_YAML,
+      })
+      store.tickets.save({
+        id: 't-fc', title: 'FC', decisionId: 'd1', channels: [], undelivered: [], inputs: [],
+        createdAt: '2026-09-09T00:00:00.000Z', updatedAt: '2026-09-09T00:00:00.000Z',
+        mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'feishu', id: 'u1' }, scope: 'all' },
+        origin: { triggerId: 'tr1', triggerIds: ['tr1'] },
+        assignments: [{ id: 'a-fc', state: 'running', createdAt: '2026-09-09T00:00:00.000Z', startedAt: '2026-09-09T00:00:00.000Z' }],
+      })
+      store.workflows.bind('t-fc', plan)
+      const st = begin(plan.definition).state
+      store.workflows.insert({
+        ticketId: 't-fc', assignmentId: 'a-fc', plan, revision: 0, phase: 'executing', state: st, startedAt: 1000, deadline: null, error: null,
+      })
+      const binding = {
+        ticketId: 't-fc', assignmentId: 'a-fc', step: 'build', round: 1, sessionId: 'wf-fc-1',
+        identity: { agent: 'dsh' as const, route: { provider: 'p1', model: 'm1' } }, permission: 'accept-edits' as const,
+      }
+      store.workflows.put({
+        assignmentId: 'a-fc', step: 'build', round: 1, binding, output: null, decision: null, review: 'none', routed: false, updatedAt: 1000,
+      })
+      await expect(sessions.ensure(binding.sessionId, dir, 'Build', 'worker', { binding }))
+        .rejects.toThrow(/session sandbox permissions could not be confirmed narrow/)
+    } finally {
+      sessions.dispose()
+      store.close()
+    }
+  })
+
+  it('enforces validateActiveBatch invariants and rejects live multi-turn/managed runs missing an active batch row (M9)', () => {
+    const dir = tempDir('wf-m9-validate-')
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    try {
+      const parallelYaml = `format: 2
+name: 校验流
+description: 跨表与批次不变量测试
+limits:
+  parallel: 3
+steps:
+  - id: entry
+    name: 入口
+    mode: input
+    output: note
+    prompt: 入口
+    next: [w1, w2, ask]
+  - id: w1
+    name: 写1
+    mode: auto
+    output: note
+    prompt: 写1
+    options: { permission: accept-edits, allowed_paths: ["src/a/**"] }
+    next: done
+  - id: w2
+    name: 写2
+    mode: auto
+    output: note
+    prompt: 写2
+    options: { permission: accept-edits, allowed_paths: ["src/b/**"] }
+    next: done
+  - id: ask
+    name: 人工
+    mode: input
+    output: note
+    prompt: 人工
+    next: done
+`
+      const plan = compile({
+        id: 'validate-wf',
+        source: 'feishu',
+        cap: 'accept-edits',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: parallelYaml,
+      })
+      const s0 = begin(plan.definition).state
+      const s1 = advance(plan.definition, s0, { kind: 'reported', report: { step: 'entry', round: 1 } })
+      expect(s1.ok).toBe(true)
+      const batchState = s1.ok ? s1.state : s0
+
+      const baseRun: Run = {
+        ticketId: 't-val', assignmentId: 'a-val', plan, revision: 1, phase: 'executing',
+        state: batchState, startedAt: 1000, deadline: null, error: null,
+      }
+      const mkBinding = (step: string, round: number) => ({
+        ticketId: 't-val', assignmentId: 'a-val', step, round, sessionId: `wf-val-${round}`,
+        identity: { agent: 'dsh' as const, route: { provider: 'p', model: 'm' } }, permission: 'accept-edits' as const,
+      })
+      const origin = { root: '/repo', commonDir: '/repo/.git', gitDir: '/repo/.git', ref: 'refs/heads/main', base: 'a'.repeat(40) }
+      const baseBatch: BatchRecord = {
+        assignmentId: 'a-val', firstRound: 2, id: randomUUID(), resolution: 'active', cleanupPending: true,
+        checkpoint: {
+          version: 1,
+          turns: [
+            { step: 'w1', round: 2, phase: 'queued', audit: null },
+            { step: 'w2', round: 3, phase: 'queued', audit: null },
+            { step: 'ask', round: 4, phase: 'input', audit: null },
+          ],
+          git: { kind: 'open', origin },
+          dropRound: null,
+          delivery: null,
+        },
+      }
+      const emptyAttempts = new Map<number, Attempt>()
+      expect(() => validateActiveBatch(baseRun, baseBatch, emptyAttempts)).not.toThrow()
+
+      // 1. More than one `ready` turn outside `state.received` -> WorkflowCorruptError
+      const twoReadyAttempts = new Map<number, Attempt>([
+        [2, { assignmentId: 'a-val', step: 'w1', round: 2, binding: mkBinding('w1', 2), output: { note: 'ok1' }, decision: null, review: 'none', routed: false, updatedAt: 1001 }],
+        [3, { assignmentId: 'a-val', step: 'w2', round: 3, binding: mkBinding('w2', 3), output: { note: 'ok2' }, decision: null, review: 'none', routed: false, updatedAt: 1002 }],
+      ])
+      expect(() => validateActiveBatch(baseRun, {
+        ...baseBatch,
+        checkpoint: {
+          ...baseBatch.checkpoint,
+          turns: [
+            { step: 'w1', round: 2, phase: 'ready', audit: { kind: 'empty' } },
+            { step: 'w2', round: 3, phase: 'ready', audit: { kind: 'empty' } },
+            { step: 'ask', round: 4, phase: 'input', audit: null },
+          ],
+        },
+      }, twoReadyAttempts)).toThrow(WorkflowCorruptError)
+
+      // 2. `git.kind === 'needs_base'` coexisting with a writable turn in `executing` -> WorkflowCorruptError
+      const execAttempts = new Map<number, Attempt>([
+        [2, { assignmentId: 'a-val', step: 'w1', round: 2, binding: mkBinding('w1', 2), output: null, decision: null, review: 'none', routed: false, updatedAt: 1001 }],
+      ])
+      expect(() => validateActiveBatch(baseRun, {
+        ...baseBatch,
+        checkpoint: {
+          ...baseBatch.checkpoint,
+          git: { kind: 'needs_base' },
+          turns: [
+            { step: 'w1', round: 2, phase: 'executing', audit: null },
+            { step: 'w2', round: 3, phase: 'queued', audit: null },
+            { step: 'ask', round: 4, phase: 'input', audit: null },
+          ],
+        },
+      }, execAttempts)).toThrow(WorkflowCorruptError)
+
+      // 3. `delivery.round` pointing to an `input` turn -> WorkflowCorruptError
+      expect(() => validateActiveBatch(baseRun, {
+        ...baseBatch,
+        checkpoint: { ...baseBatch.checkpoint, delivery: { inputId: 'in-1', round: 4 } },
+      }, emptyAttempts)).toThrow(WorkflowCorruptError)
+
+      // 4. Persisted live multi-turn run WITHOUT an active `workflow_batches` row -> SqliteWorkflowStore.get() throws WorkflowCorruptError!
+      store.workflows.bind('t-val', plan)
+      store.workflows.insert(baseRun)
+      store.workflows.put({
+        assignmentId: 'a-val', step: 'entry', round: 1, binding: null, output: { note: 'go' },
+        decision: { assignment_id: 'a-val', step: 'entry', round: 1, revision: 0, action: 'input', value: 'go' },
+        review: 'none', routed: true, updatedAt: 999,
+      })
+      expect(() => store.workflows.get('a-val')).toThrow(WorkflowCorruptError)
+    } finally {
       store.close()
     }
   })

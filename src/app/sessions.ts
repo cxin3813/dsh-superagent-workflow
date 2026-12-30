@@ -189,6 +189,10 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role/step model, decorates it with prompts/skills/tools, sets permissions (skipping `danger-full-access` for workflow steps), and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', step?: EnsureStepOptions): Promise<Agent> {
     const ctx = this.ctx
+    const stepBinding = step?.binding ?? (isWorkflowSessionId(id) ? this.workflowBindingOf(id) : undefined)
+    if (isWorkflowSessionId(id) && !stepBinding) {
+      throw new Error(`Unknown workflow session "${id}" cannot be initialized`)
+    }
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
@@ -198,30 +202,35 @@ export class Sessions {
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
-    const stepBinding = step?.binding ?? (isWorkflowSessionId(id) ? this.workflowBindingOf(id) : undefined)
-    if (isWorkflowSessionId(id)) {
-      if (!stepBinding) {
-        throw new Error(`Unknown workflow session "${id}" cannot be initialized`)
-      }
-      if (result.agent.session.header?.cwd && cwd && canonicalDir(result.agent.session.header.cwd) !== canonicalDir(cwd)) {
-        throw new Error(`Workflow step session "${id}" cwd mismatch: expected "${cwd}", got "${result.agent.session.header.cwd}"`)
-      }
-      await initializeRoleModel(ctx, result.agent, stepBinding.identity.route, {
-        ...(step?.resolvedModel ? { resolved: step.resolvedModel } : {}),
-        enforceIdentity: true,
-      })
-      await this.decorate(result.agent)
-      this.narrowWorkflowPermissions(result.agent, stepBinding)
-      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-      return result.agent
-    }
     if (stepBinding) {
+      let run: ReturnType<NonNullable<Store['workflows']>['get']>
+      try { run = this.host.store.workflows?.get(stepBinding.assignmentId) }
+      catch { run = undefined }
+      const managedWritable = !!(run && batchUsesGit(run.plan, run.state.batch) && isWritableModelTurn(run.plan, stepBinding.step))
+      const headerCwd = result.agent.session.header?.cwd
+      if (managedWritable) {
+        const activeBatchId = this.host.store.workflows?.activeBatchId(stepBinding.assignmentId)
+        if (!this.host.stateDir || !activeBatchId) {
+          throw new Error(`Workflow step session "${id}" cannot verify lane workspace: missing stateDir or active batch`)
+        }
+        const derived = laneDirectory(this.host.stateDir, activeBatchId, stepBinding.round)
+        if (!headerCwd) {
+          throw new Error(`Workflow step session "${id}" is missing session header.cwd (expected lane "${derived}")`)
+        }
+        if (canonicalDir(headerCwd) !== canonicalDir(derived) || (cwd && canonicalDir(cwd) !== canonicalDir(derived))) {
+          throw new Error(`Workflow step session "${id}" cwd mismatch: expected lane "${derived}", got "${headerCwd}"`)
+        }
+      } else if (headerCwd && cwd && canonicalDir(headerCwd) !== canonicalDir(cwd)) {
+        throw new Error(`Workflow step session "${id}" cwd mismatch: expected "${cwd}", got "${headerCwd}"`)
+      }
       await initializeRoleModel(ctx, result.agent, stepBinding.identity.route, {
         ...(step?.resolvedModel ? { resolved: step.resolvedModel } : {}),
         enforceIdentity: true,
       })
       await this.decorate(result.agent)
-      this.narrowWorkflowPermissions(result.agent, stepBinding)
+      if (!this.narrowWorkflowPermissions(result.agent, stepBinding)) {
+        throw new Error(`Workflow step "${stepBinding.step}" cannot run with accept-edits: session sandbox permissions could not be confirmed narrow`)
+      }
       await ctx.sessionController.rename({ sessionId: id as SessionId, title })
       return result.agent
     }
@@ -367,8 +376,8 @@ export class Sessions {
   }
   /**
    * Read the effective sandbox mode for `session` from `permissionPresets` (and `sessionProjections` when `custom`).
-   * Returns `'unmanaged'` when the host does not expose `permissionPresets.current` or `sessionProjections` (minimal unit-test stubs),
-   * or `'unknown'` when the host exposes presets/projections but the effective sandbox cannot be confirmed safe.
+   * Returns `'unmanaged'` ONLY when neither `permissionPresets` nor `sessionProjections` service is installed;
+   * returns `'unknown'` whenever a permissions service is installed but the effective sandbox cannot be confirmed safe.
    */
   private readWorkflowSandbox(session: Agent['session']): 'read-only' | 'workspace-write' | 'danger-full-access' | 'unknown' | 'unmanaged' {
     const presets = this.ctx.get('permissionPresets') as {
@@ -378,6 +387,7 @@ export class Sessions {
     const projections = this.ctx.get('sessionProjections') as {
       stateOf?: (s: Agent['session'], key: string) => unknown
     } | undefined
+    if (!presets && !projections) return 'unmanaged'
     const readProjection = (): 'read-only' | 'workspace-write' | 'danger-full-access' | undefined => {
       try {
         const state = projections?.stateOf?.(session, 'permissions') as { sandbox?: unknown } | undefined
@@ -387,7 +397,10 @@ export class Sessions {
       } catch { /* fall through */ }
       return undefined
     }
-    if (typeof presets?.current === 'function') {
+    if (presets) {
+      if (typeof presets.current !== 'function') {
+        return readProjection() ?? 'unknown'
+      }
       let currentName: string
       try { currentName = presets.current(session) } catch { return 'unknown' }
       if (currentName === 'custom') return readProjection() ?? 'unknown'
@@ -407,8 +420,7 @@ export class Sessions {
       }
       return 'unknown'
     }
-    const projected = readProjection()
-    return projected ?? 'unmanaged'
+    return readProjection() ?? 'unknown'
   }
   /**
    * Narrow overly permissive host sandbox presets (`danger-full-access`) to `workspace-write` for `accept-edits` workflow steps.
@@ -443,7 +455,7 @@ export class Sessions {
     const after = this.readWorkflowSandbox(agent.session)
     return after === 'workspace-write' || after === 'read-only'
   }
-  /** Resolve the expected working directory for a workflow step session (lane dir for managed writes, ticket dir otherwise). */
+  /** Resolve the expected working directory for a workflow step session (strictly derived lane dir for managed writes, ticket dir otherwise). */
   private workflowStepCwd(
     stepBinding: StepBinding,
     run: NonNullable<ReturnType<NonNullable<Store['workflows']>['get']>>,
@@ -457,8 +469,11 @@ export class Sessions {
     const activeBatchId = this.host.store.workflows?.activeBatchId(stepBinding.assignmentId)
     const derived = this.host.stateDir && activeBatchId ? laneDirectory(this.host.stateDir, activeBatchId, stepBinding.round) : undefined
     const headerCwd = agent.session.header?.cwd
-    const mismatch = !!(derived && headerCwd && canonicalDir(derived) !== canonicalDir(headerCwd))
-    return { managedWritable: true, cwd: derived ?? headerCwd ?? '', mismatch }
+    if (!derived || !headerCwd) {
+      return { managedWritable: true, cwd: '', mismatch: true }
+    }
+    const mismatch = canonicalDir(derived) !== canonicalDir(headerCwd)
+    return { managedWritable: true, cwd: mismatch ? '' : derived, mismatch }
   }
   /** Decorate a `wf-*` step session with step-scoped prompt, narrowed sandbox permissions, narrow tools, and live turn/path tool guards. */
   private decorateWorkflow(agent: Agent): void {
@@ -482,10 +497,12 @@ export class Sessions {
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
-    this.narrowWorkflowPermissions(agent, stepBinding)
+    const permissionsSafe = this.narrowWorkflowPermissions(agent, stepBinding)
 
     const { step } = node
-    const allowedBuiltin: readonly string[] = stepBinding.permission === 'accept-edits' ? WORKFLOW_EDIT_TOOLS : WORKFLOW_READ_TOOLS
+    const allowedBuiltin: readonly string[] = stepBinding.permission === 'accept-edits' && permissionsSafe
+      ? WORKFLOW_EDIT_TOOLS
+      : WORKFLOW_READ_TOOLS
     const allowedSet = new Set<string>([...allowedBuiltin, 'report_step', 'orchestrator_read'])
     const branchLabels = 'branches' in step ? step.branches.map(branch => branch.label) : undefined
     const allowedPaths = step.options?.allowed_paths
@@ -585,8 +602,16 @@ export class Sessions {
           if (!tc || tc.phase !== 'executing') {
             return `Workflow step "${stepBinding.step}" round ${stepBinding.round} is no longer executing (turn phase: ${tc?.phase ?? 'missing'})`
           }
-        } else if (latestRun.phase !== 'executing') {
-          return `Workflow step "${stepBinding.step}" is no longer executing (phase: ${latestRun.phase})`
+        } else {
+          const legacyV12 = latestRun.state.batch.length === 1
+            && latestRun.state.received.length === 0
+            && !batchUsesGit(latestRun.plan, latestRun.state.batch)
+          if (!legacyV12) {
+            return `Workflow active batch record is missing for step "${stepBinding.step}"`
+          }
+          if (latestRun.phase !== 'executing') {
+            return `Workflow step "${stepBinding.step}" is no longer executing (phase: ${latestRun.phase})`
+          }
         }
         const attempt = host.store.workflows?.attempt(stepBinding.assignmentId, stepBinding.round)
         if (!attempt?.binding || attempt.binding.sessionId !== stepBinding.sessionId) {

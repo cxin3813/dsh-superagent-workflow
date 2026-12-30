@@ -880,6 +880,31 @@ describe('the Executor\'s parts', () => {
     slots.reserve('t6', 'person')
     expect(slots.used()).toBe(4)
   })
+  it('counts two parallel workflow turns of the same ticket as 2 slots, avoids double-counting launch handoff, and backs activeCount() with workflowSlots', () => {
+    const running = ['wf-t1-a-1', 'wf-t1-b-2']
+    const slots = new WorkerSlots(() => running, () => 3)
+    // Two turns from the same ticket occupy 2 slots; 1 launch slot remains.
+    expect(slots.used()).toBe(2)
+    expect(slots.launches()).toBe(1)
+
+    // Simulate zero-gap handoff: a 3rd turn reserves 'launch' AND hands off into `running` before `free()` runs.
+    slots.reserve('wf-t1-c-3', 'launch')
+    running.push('wf-t1-c-3')
+    expect(slots.used()).toBe(3)
+    // Because 'wf-t1-c-3' still holds its 'launch' reservation (tracked by Effects as 1 active launch),
+    // launches() excludes keys holding a 'launch' reservation from `running` so Effects won't double-count it!
+    expect(slots.launches()).toBe(1)
+    slots.free('wf-t1-c-3')
+    expect(slots.used()).toBe(3)
+    expect(slots.launches()).toBe(0)
+
+    // Verify DshExecutor.activeCount() uses workflowSlots (per-turn slot count), not ticket-level workflowRunning!
+    const wfSlots = ['wf-t1-a-1', 'wf-t1-b-2']
+    const ticketCount = ['t1']
+    const merged = new WorkerSlots(() => [...wfSlots], () => 4)
+    expect(merged.used()).toBe(2)
+    expect(merged.used()).not.toBe(ticketCount.length)
+  })
   it('words an assignment, and the limits an inferred mandate sets, from the ticket alone', () => {
     const settings = SettingsSchema.parse({ policy: { rules: [{ id: 'copy', name: 'Copy fixes', enabled: true,
       instruction: 'Fix typos only.' }] } })

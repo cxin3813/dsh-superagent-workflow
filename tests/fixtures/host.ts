@@ -383,20 +383,26 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
   const presetState = new Map<string, string>()
-  const permissionPresets = options.permissionPresets
-    ? {
-      current: vi.fn((session: { id: string }) => presetState.get(session.id) ?? options.permissionPresets!.defaultPreset),
-      resolve: vi.fn((name: string) => {
-        const spec = options.permissionPresets!.presets[name]
-        if (!spec) throw new Error(`Unknown preset ${name}`)
-        return spec
-      }),
-      set: vi.fn((session: { id: string }, name: string) => {
-        if (!options.permissionPresets!.presets[name]) throw new Error(`Unknown preset ${name}`)
-        presetState.set(session.id, name)
-      }),
-    }
-    : { set: vi.fn<(...args: unknown[]) => void>() }
+  const effectivePresets: PermissionPresetsFixtureConfig = options.permissionPresets ?? {
+    defaultPreset: 'danger-full-access',
+    presets: {
+      'read-only': { sandbox: 'read-only', approval: 'never' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+    },
+  }
+  const permissionPresets = {
+    current: vi.fn((session: { id: string }) => presetState.get(session.id) ?? effectivePresets.defaultPreset),
+    resolve: vi.fn((name: string) => {
+      const spec = effectivePresets.presets[name]
+      if (!spec) throw new Error(`Unknown preset ${name}`)
+      return spec
+    }),
+    set: vi.fn((session: { id: string }, name: string) => {
+      if (!effectivePresets.presets[name]) throw new Error(`Unknown preset ${name}`)
+      presetState.set(session.id, name)
+    }),
+  }
   const sessionProjections = options.permissionPresets?.customSandbox
     ? {
       stateOf: (session: { id: string }, key: string) => {

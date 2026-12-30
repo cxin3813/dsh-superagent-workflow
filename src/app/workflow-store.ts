@@ -10,6 +10,7 @@ import {
   Resolution,
   WorkflowConflictError,
   WorkflowCorruptError,
+  batchUsesGit,
   decode,
   deserializePlan,
   encode,
@@ -114,6 +115,15 @@ export class SqliteWorkflowStore implements WorkflowStore {
           if (att) attemptMap.set(turn.round, att)
         }
         validateActiveBatch(run, active, attemptMap)
+      } else {
+        const legacyV12 = state.status.kind === 'running'
+          && state.batch.length === 1
+          && state.received.length === 0
+          && !batchUsesGit(plan, state.batch)
+          && this.batch(assignmentId, state.batch[0]!.round) === undefined
+        if (!legacyV12) {
+          throw new WorkflowCorruptError(`workflow_runs(${assignmentId}) is live but missing active workflow_batches row`)
+        }
       }
     }
     return run

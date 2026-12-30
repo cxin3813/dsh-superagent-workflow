@@ -956,5 +956,54 @@ steps:
     h.runtime.engine.threadClosed({ source: 'github', id: '99' }, 'merged', new Date().toISOString())
     expect(h.runtime.store.tickets.get(t3.ticket.id)!.ended?.outcome).toBe('merged')
     expect((await h.api('GET', `tickets/${t3.ticket.id}/workflow`)).body.phase).toBe('done')
+
+    // Phase 3 serial regression: every serial batch wrote and closed a `workflow_batches` journal row (`git.kind === 'none'`).
+    const t3Assign = latestAssignment(h.runtime.store.tickets.get(t3.ticket.id)!)!.id
+    const t3Batches = h.runtime.store.workflows.batches(t3Assign)
+    expect(t3Batches).toHaveLength(2)
+    expect(t3Batches.every(b => b.checkpoint.git.kind === 'none' && b.resolution === 'applied' && !b.cleanupPending)).toBe(true)
+  })
+
+  it('backfills legacy v12 live single-turn runs without workflow_batches rows on startup resume()', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wf-v12-backfill-'))
+    dirs.push(dir)
+    const wfConfig = [{
+      id: 'v12-serial',
+      source: 'feishu',
+      cap: 'read-only',
+      candidates: CANDIDATES,
+      yaml: SELF_LOOP_YAML,
+    }]
+    const h1 = await startRuntime({ directory: dir, keepDirectory: true, workflows: wfConfig })
+    const { ticket } = await h1.acceptedTicket(feishu('1', '@bot v12 回填测试'))
+    await vi.waitFor(async () => {
+      expect(((await h1.api('GET', `tickets/${ticket.id}/workflow`)).body.current as { session_id: string | null } | null)?.session_id).toBeTruthy()
+    })
+    const v = await h1.api('GET', `tickets/${ticket.id}/workflow`)
+    const assignId = String(v.body.assignment_id)
+    const sid = (v.body.current as { session_id: string }).session_id
+    // Submit output, then stop cleanly before deleting `workflow_batches` to simulate a migrated v12 `submitted` row.
+    await h1.api('POST', 'executor/pause', { paused: true })
+    expect(await h1.runTool(sid, 'report_step', { outcome: '完成', note: 'v12 work done' })).toEqual({ accepted: true })
+    await h1.stop()
+
+    // Delete `workflow_batches` rows so the DB looks exactly like a freshly migrated schema 12 -> 13 live single-turn run!
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    store.db.prepare('DELETE FROM workflow_batches WHERE assignment_id = ?').run(assignId)
+    expect(store.workflows.activeBatch(assignId)).toBeUndefined()
+    // Single-turn non-managed v12 run is still readable by `get()` without throwing WorkflowCorruptError!
+    expect(store.workflows.get(assignId)?.phase).toBe('submitted')
+    store.close()
+
+    // Reopen Runtime -> resume() backfills the batch journal row and settles the submitted v12 turn to `done`!
+    const h2 = await startRuntime({ directory: dir, workflows: wfConfig })
+    hosts.push(h2)
+    await h2.api('POST', 'executor/pause', { paused: false })
+    await vi.waitFor(async () => {
+      expect((await h2.api('GET', `tickets/${ticket.id}/workflow`)).body.phase).toBe('done')
+    })
+    const batches = h2.runtime.store.workflows.batches(assignId)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toMatchObject({ firstRound: 1, resolution: 'applied', cleanupPending: false })
   })
 })

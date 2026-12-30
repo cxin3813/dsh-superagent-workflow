@@ -277,10 +277,10 @@ export class Runtime extends Service implements SourceHost {
       const coreAgents = coreIds.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       const wfAgents = wfIds.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of [...coreAgents, ...wfAgents]) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      // Stop workflow sessions with bounded waits in parallel with effects drain so a hung wf-* agent never blocks shutdown.
+      // Stop workflow sessions and publishers with bounded waits in parallel with effects drain so a hung wf-* agent never blocks shutdown.
       await Promise.allSettled([passes, this.effects.drain(), ...coreAgents.map(agent => agent.whenIdle()), this.workflow.shutdown()])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
-      await Promise.allSettled([this.executor.shutdown(), this.workflow.shutdown()])
+      await this.executor.shutdown()
       this.workflow.dispose()
       this.executor.dispose()
       this.sessions.dispose()

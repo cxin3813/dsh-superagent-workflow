@@ -640,7 +640,9 @@ export function validateActiveBatch(run: Run, record: BatchRecord, attempts: Rea
     }
   }
 
+  const receivedRounds = new Set<number>()
   for (const r of run.state.received) {
+    receivedRounds.add(r.round)
     const tc = turnsByRound.get(r.round)
     const attempt = attempts.get(r.round)
     if (!tc || tc.phase !== 'ready' || !attempt || attempt.routed) {
@@ -653,6 +655,17 @@ export function validateActiveBatch(run: Run, record: BatchRecord, attempts: Rea
         `${prefix}received label ${JSON.stringify(r.label)} for ${r.step}#${r.round} does not match attempt outcome ${JSON.stringify(actual)}`,
       )
     }
+  }
+
+  // At most one `ready` turn may be absent from `state.received` (the final turn transitioning the batch, or `dropRound`).
+  const readyOutsideReceived = turns.filter(tc => tc.phase === 'ready' && !receivedRounds.has(tc.round))
+  if (
+    readyOutsideReceived.length > 1
+    || (readyOutsideReceived.length === 1 && !turns.every(tc => tc.phase === 'ready') && dropRound !== readyOutsideReceived[0]!.round)
+  ) {
+    throw new WorkflowCorruptError(
+      `${prefix}invalid ready turns outside state.received: [${readyOutsideReceived.map(t => `${t.step}#${t.round}`).join(', ')}]`,
+    )
   }
 
   if (dropRound !== null) {
@@ -669,8 +682,38 @@ export function validateActiveBatch(run: Run, record: BatchRecord, attempts: Rea
     }
   }
 
-  if (delivery !== null && !turnsByRound.has(delivery.round)) {
-    throw new WorkflowCorruptError(`${prefix}delivery round ${delivery.round} does not belong to this batch`)
+  if (delivery !== null) {
+    const deliveryTurn = turnsByRound.get(delivery.round)
+    if (!deliveryTurn) {
+      throw new WorkflowCorruptError(`${prefix}delivery round ${delivery.round} does not belong to this batch`)
+    }
+    const deliveryNode = run.plan.definition.nodes.get(deliveryTurn.step)
+    if (!deliveryNode || deliveryNode.step.mode === 'input') {
+      throw new WorkflowCorruptError(`${prefix}delivery round ${delivery.round} (${deliveryTurn.step}) must reference a model turn`)
+    }
+  }
+
+  if (git.kind === 'needs_base') {
+    let startingCount = 0
+    for (const tc of turns) {
+      if (tc.phase === 'starting') startingCount++
+      const writable = isWritableModelTurn(run.plan, tc.step)
+      if (!writable) continue
+      const attempt = attempts.get(tc.round)
+      if (
+        tc.audit !== null
+        || attempt?.binding != null
+        || tc.phase === 'executing'
+        || tc.phase === 'submitted'
+        || tc.phase === 'review'
+        || tc.phase === 'ready'
+      ) {
+        throw new WorkflowCorruptError(`${prefix}git.needs_base cannot coexist with writable turn ${tc.step}#${tc.round} in phase "${tc.phase}"`)
+      }
+    }
+    if (startingCount > 1) {
+      throw new WorkflowCorruptError(`${prefix}git.needs_base allows at most one starting turn (got ${startingCount})`)
+    }
   }
 
   if (git.kind === 'prepared' || git.kind === 'publishing') {
