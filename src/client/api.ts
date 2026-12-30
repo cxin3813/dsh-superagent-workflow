@@ -7,6 +7,14 @@ import type { SetupProblem } from '../setup.ts'
 
 /** Host rejection identified by a structured user error code and interpolation values. */
 export interface UserFailure { code: UserErrorCode; values: Record<string, string> }
+/** Machine-readable workflow library and runtime authorization error codes returned by management routes. */
+export const WORKFLOW_LIBRARY_CODES = [
+  'invalidRequest', 'invalidWorkflow', 'workflowNotFound',
+  'sourceNotFound', 'revisionConflict', 'duplicateId',
+  'sourceInUse', 'workflowInUse', 'approvalConflict',
+  'notApproved', 'hashMismatch', 'corruptSnapshot',
+] as const
+export type WorkflowLibraryCode = typeof WORKFLOW_LIBRARY_CODES[number]
 /**
  * Represents a failed management API request with a localized message and structured diagnostic details.
  * Thrown by API callers and inspected by UI views and draft state to distinguish validation issues, missing records,
@@ -15,7 +23,10 @@ export interface UserFailure { code: UserErrorCode; values: Record<string, strin
  */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number,
-    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean } = {}) {
+    readonly details: {
+      issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean
+      code?: WorkflowLibraryCode; currentRevision?: number
+    } = {}) {
     super(message)
   }
   get issues() { return this.details.issues ?? [] }
@@ -28,6 +39,8 @@ export interface ApiMessages {
   user: (failure: UserFailure) => string
 }
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
+const isWorkflowLibraryCode = (code: unknown): code is WorkflowLibraryCode =>
+  typeof code === 'string' && (WORKFLOW_LIBRARY_CODES as readonly string[]).includes(code)
 
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
@@ -43,16 +56,18 @@ async function api<T>(messages: ApiMessages, path: string, method: string, body?
   try { value = text ? JSON.parse(text) : {} } catch { value = undefined }
   if (!response.ok) {
     const failure = (value ?? {}) as { error?: unknown; issues?: unknown; setup?: SetupProblem; code?: unknown
-      values?: Record<string, string> }
+      values?: Record<string, string>; currentRevision?: unknown }
     const issues = Array.isArray(failure.issues) ? failure.issues as { path: string; message: string }[] : []
     const user = isUserError(failure.code) ? { code: failure.code, values: failure.values ?? {} } : undefined
+    const code = isWorkflowLibraryCode(failure.code) ? failure.code : undefined
+    const currentRevision = typeof failure.currentRevision === 'number' ? failure.currentRevision : undefined
     // dsh-superagent always responds with a body; an empty 404 comes from the DSH web server when dsh-superagent routes are unmounted during startup or restart.
     const { status } = response
     const message = failure.setup ? messages.setup(failure.setup) : user ? messages.user(user)
       : typeof failure.error === 'string' ? failure.error : !text && status === 404 ? messages.notRunning
       : status >= 500 ? messages.serverError(status) : messages.requestFailed(status)
     throw new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
-      ...text ? {} : { unreachable: true } })
+      ...code ? { code } : {}, ...currentRevision !== undefined ? { currentRevision } : {}, ...text ? {} : { unreachable: true } })
   }
   return value as T
 }
@@ -138,3 +153,16 @@ export type PromptsView = ApiResponse<'GET prompts'>
 export type PromptConfig = PromptsView['defaults']
 export type ThreadFacts = TicketRow['threads'][number]
 export type Actor = TriggerRow['actor']
+export type ModelCatalog = ApiResponse<'GET models'>
+export type WorkflowView = ApiResponse<'GET tickets/:id/workflow'>
+export type WorkflowViewTurn = NonNullable<WorkflowView['current']>
+export type WorkflowBatchTurn = WorkflowView['batch'][number]
+export type HumanDecision = ApiRequest<'POST tickets/:id/workflow'>['body']
+export type WorkflowListView = ApiResponse<'GET workflows'>
+export type WorkflowSummary = WorkflowListView['items'][number]
+export type WorkflowDetail = ApiResponse<'GET workflows/:key'>
+export type WorkflowDraft = ApiRequest<'POST workflows/validate'>['body']
+export type WorkflowCandidate = WorkflowDraft['candidates'][number]
+export type WorkflowChecked = ApiResponse<'POST workflows/validate'>
+export type WorkflowVersionInfo = WorkflowDetail['selected']
+export type WorkflowIssue = WorkflowDetail['issues'][number]
