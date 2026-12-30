@@ -1,5 +1,6 @@
 /** Localization, reason formatting, message marker cleanup, and relative timestamp helpers. */
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
+import { ApiError } from './api.ts'
 import type { DshSuperagentKey } from './locales.ts'
 import type { Localized } from '../sources/kind.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -8,6 +9,15 @@ import { reasonText, type Reason } from '../core/reasons.ts'
 
 export type T = Translate<DshSuperagentKey>
 export const errorText = (failure: unknown): string => failure instanceof Error ? failure.message : String(failure)
+/** Format a workflow management or execution failure using localized library error codes when present, falling back to the host message. */
+export function workflowErrorText(t: T, failure: unknown): string {
+  if (failure instanceof ApiError && failure.details.code) {
+    const key = `workflow.error.${failure.details.code}` as DshSuperagentKey
+    const label = t(key)
+    return label !== key ? label : failure.message
+  }
+  return errorText(failure)
+}
 export const localized = (t: T, text: Localized | string | undefined): string =>
   typeof text === 'string' ? text : text ? text[t('lang') === 'en' ? 'en' : 'zh'] : ''
 export const actorName = (t: T, actor: { name?: Localized } | undefined): string => actor?.name ? localized(t, actor.name)

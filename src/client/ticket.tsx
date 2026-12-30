@@ -1,12 +1,13 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
 import { useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
-import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
-import { usePanel } from './provider.tsx'
+import { usePanel, usePanelData } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
+import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when, workflowErrorText } from './text.ts'
+import { TicketWorkflowSection, hasActiveHumanTurn } from './ticket-workflow.tsx'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
 
@@ -107,8 +108,13 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
 
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
-  const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
-  const after = async (request: Promise<unknown>) => { await request; await reload() }
+  const { restarts, reload: reloadPanel } = usePanelData()
+  const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id, restarts])
+  const workflowPoll = usePoll(() => call('GET tickets/:id/workflow', { id }), [id, restarts])
+  const after = async (request: Promise<unknown>) => {
+    await request
+    await Promise.all([reload(), workflowPoll.reload(), reloadPanel()])
+  }
   if (!data) return <><PageHead
     title={t('term.ticket')} />{error instanceof ApiError && error.missing ? <Hint>{t('ticketNotFound')}</Hint> : <LoadState
       error={error} loading />}</>
@@ -125,12 +131,20 @@ export function TicketPage({ id }: { id: string }) {
     return reason ? t('endedAt', { time, outcome, reason }) : t('endedAtShort', { time, outcome })
   })()
   const channel = data.channels[0]
+  const workflow = workflowPoll.data
+  const workflowError = workflowPoll.error
+  const workflowPending = workflow === undefined && workflowError === undefined
+  const ordinaryTicket = !workflow && workflowError instanceof ApiError && workflowError.missing
+  const hideChannelAnswer = workflowPending || hasActiveHumanTurn(data.state === 'open', workflow)
+  const retryTicket = () => after(call('POST tickets/:id/retry', { id }).catch(failure => {
+    throw failure instanceof ApiError && failure.details.code ? new Error(workflowErrorText(t, failure)) : failure
+  }))
   return <>
     <PageHead title={data.title}>
       {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: valueLabel(t, 'source', opening.source) })}</ActionLink>}
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}
-        onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}
+        onConfirm={retryTicket} />}
       {data.sessionId && <SessionButton variant="outline" sessionId={data.sessionId} />}
     </PageHead>
     {error && <LoadState error={error} loading={false} />}
@@ -143,7 +157,7 @@ export function TicketPage({ id }: { id: string }) {
     {ended && <Hint>{ended}</Hint>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
-      {channel && <div className="dt-banner-actions">
+      {channel && !hideChannelAnswer && <div className="dt-banner-actions">
         <ActionLink href={channel.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source', channel.source) })}</ActionLink>
       </div>}</div>}
     {/* Ordinary progress stays in the Session/Channels; only a report that halted work (blocked/failed) is shown here. */}
@@ -153,6 +167,22 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {workflowPending && <p className="dt-hint" role="status">{t('workflow.loading')}</p>}
+    {!workflow && workflowError && !ordinaryTicket && <div className="dt-banner dt-danger" role="alert">
+      <span>{workflowErrorText(t, workflowError)}</span>
+      <div className="dt-banner-actions">
+        <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
+          onClick={() => { void workflowPoll.reload() }}>{t('workflow.reload')}</Button>
+      </div>
+    </div>}
+    {workflow && <TicketWorkflowSection
+      ticketId={id}
+      ticketOpen={data.state === 'open'}
+      view={workflow}
+      pollError={workflowError}
+      reloadWorkflow={workflowPoll.reload}
+      reloadTicket={reload}
+    />}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>

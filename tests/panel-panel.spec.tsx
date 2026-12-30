@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 // Panel search, glossary, route persistence, and host-down fallback.
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, click, type, text, field } from './fixtures/panel.tsx'
+import { parseRoute, routeLabel } from '../src/client/route.ts'
+import { usePanel, mount, remount, settle, all, click, find, tab, type, text, field, translator } from './fixtures/panel.tsx'
 import { server, found } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -45,7 +46,7 @@ it('returns to the exact page after a remount of the main panel', async () => {
 
 it('shows domain terms in the interface language only and lists both languages in the (?) glossary', async () => {
   await mount(en)
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Source', 'Trigger', 'Eval', 'Execution', 'Settings'])
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Source', 'Trigger', 'Eval', 'Execution', 'Workflows', 'Settings'])
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!
@@ -91,3 +92,55 @@ it('shows the answer to the latest search only', async () => {
   await act(async () => { release() }); await settle()
   expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
 })
+
+describeWorkflowNavigation()
+
+function describeWorkflowNavigation() {
+  let restoreFetch: (() => void) | undefined
+  afterEach(() => { restoreFetch?.(); restoreFetch = undefined })
+
+  it('navigates Workflows in both languages, keeps workflow route labels distinct from Ticket, returns from detail, and restores after remount', async () => {
+    const key = '11111111-1111-4111-8111-111111111111'
+    const sha = 'a'.repeat(64)
+    const specSha = 'b'.repeat(64)
+    const versionInfo = {
+      version: 1, name: 'Code Review Flow', sha256: sha, specSha256: specSha,
+      status: 'approved', approvedAt: '2026-09-23T00:00:00Z', revokedAt: null,
+    }
+    const summary = { ...versionInfo, key, id: 'review-flow', revision: 2, source: 'feishu', origin: 'panel' }
+    const detail = {
+      workflow: summary, selected: versionInfo,
+      draft: { yaml: 'format: 2\nname: Code Review Flow\n', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'worker-provider', model: 'worker-model' }, hints: [] }] },
+      versions: [versionInfo], issues: [],
+    }
+    const originalFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
+      const address = new URL(url, 'http://127.0.0.1:3082')
+      const path = address.pathname.replace('/orchestrator/api/', '')
+      if (path === 'workflows') return Response.json({ items: [summary] })
+      if (path === `workflows/${key}`) return Response.json(detail)
+      return originalFetch(url, init)
+    }))
+    restoreFetch = () => { vi.stubGlobal('fetch', originalFetch) }
+
+    expect(routeLabel(translator(zh), { page: 'workflows', id: key })).toBe(zh['term.workflow'])
+    expect(routeLabel(translator(en), { page: 'workflows', id: key })).toBe(en['term.workflow'])
+    expect(parseRoute({ page: 'workflows', id: '  bad  ' })).toEqual({ page: 'workflows' })
+    expect(parseRoute({ page: 'workflows', id: key })).toEqual({ page: 'workflows', id: key })
+
+    await mount(zh)
+    await click(tab(zh['tab.workflows']))
+    expect(tab(zh['tab.workflows']).getAttribute('aria-selected')).toBe('true')
+    await click('Code Review Flow')
+    expect(text()).toContain('review-flow')
+    expect(text()).toContain(sha)
+
+    await remount(en)
+    expect(tab(en['tab.workflows']).getAttribute('aria-selected')).toBe('true')
+    expect(text()).toContain('Code Review Flow')
+    expect(text()).toContain(en['workflow.status.approved'])
+
+    await click(find(en['workflow.backToList']))
+    expect(text()).toContain(en['workflow.selectHint'])
+  })
+}
