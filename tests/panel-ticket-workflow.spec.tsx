@@ -85,12 +85,55 @@ it('shows no empty workflow Section while first packet is delayed, restores ordi
   expect(all('.dt-section-title .dt-section-name').map(el => el.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
   expect(all('.dt-banner a').map(a => a.textContent)).toEqual(['去飞书回答'])
 
-  // Restart empty-body 404 (unreachable) on workflow endpoint -> NOT treated as ordinary ticket!
+  // Restart empty-body 404 (unreachable) on workflow endpoint -> NOT treated as ordinary ticket, and channel answer link stays hidden!
   server.respondToWorkflow = async () => ({ status: 404 })
   at({ page: 'execution', id: 't1' })
   await remount(zh)
   expect(text()).toContain(zh.hostNotRunning)
   expect(find(zh['workflow.reload'])).toBeTruthy()
+  expect(all('.dt-banner a')).toEqual([])
+})
+
+it('keeps channel answer link hidden when first workflow GET fails with empty 404 or 500 and restores according to rule after reload', async () => {
+  attentionTicket('feishu')
+
+  // Case 1: first GET returns empty-body 404 -> answer link hidden; reload returns active human turn -> still hidden; reload returns no human turn -> restored.
+  let mode: 'empty404' | 'error500' | 'human' | 'running' | 'ordinary' = 'empty404'
+  server.respondToWorkflow = async req => {
+    if (req.method !== 'GET') return undefined
+    if (mode === 'empty404') return { status: 404 }
+    if (mode === 'error500') return { status: 500, body: { error: 'Internal failure' } }
+    if (mode === 'human') return { status: 200, body: mixedView() }
+    if (mode === 'running') {
+      const view = mixedView()
+      return { status: 200, body: mixedView({ current: null, batch: [view.batch[0]!, view.batch[3]!] }) }
+    }
+    return undefined
+  }
+
+  at({ page: 'execution', id: 't1' })
+  await mount(zh)
+  expect(text()).toContain(zh.hostNotRunning)
+  expect(all('.dt-banner a')).toEqual([])
+
+  // Reload gets active human turn -> answer link remains hidden.
+  mode = 'human'
+  await click(find(zh['workflow.reload']))
+  expect(all('.dt-banner a')).toEqual([])
+
+  // Reload gets no active human turn -> answer link restores.
+  mode = 'running'
+  await remount(zh)
+  expect(all('.dt-banner a').map(a => a.textContent)).toEqual(['去飞书回答'])
+
+  // Case 2: first GET returns 500 -> answer link hidden; reload confirms ordinary ticket (business 404) -> answer link restores.
+  mode = 'error500'
+  at({ page: 'execution', id: 't1' })
+  await remount(zh)
+  expect(all('.dt-banner a')).toEqual([])
+  mode = 'ordinary'
+  await click(find(zh['workflow.reload']))
+  expect(all('.dt-banner a').map(a => a.textContent)).toEqual(['去飞书回答'])
 })
 
 it('hides Feishu and GitHub channel answer links during active human turns, preserves thread link, omits empty session links, and restores answer link once human turns clear', async () => {

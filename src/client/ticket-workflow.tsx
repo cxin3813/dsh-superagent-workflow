@@ -95,7 +95,7 @@ function TurnActionForm({ turn, disabled, conflictMessage, onSubmit }: TurnFormP
       if (disabled) return
       if (turn.required && !value.trim()) { setError(t('workflow.inputRequired')); return }
       if (turn.choices.length > 0 && value !== '' && !turn.choices.includes(value)) {
-        setError(t('workflow.inputRequired'))
+        setError(t('workflow.inputInvalidChoice'))
         return
       }
       if (turn.outcomes.length > 0 && !turn.outcomes.includes(outcome)) {

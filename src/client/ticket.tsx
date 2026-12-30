@@ -135,7 +135,7 @@ export function TicketPage({ id }: { id: string }) {
   const workflowError = workflowPoll.error
   const workflowPending = workflow === undefined && workflowError === undefined
   const ordinaryTicket = !workflow && workflowError instanceof ApiError && workflowError.missing
-  const hideChannelAnswer = workflowPending || hasActiveHumanTurn(data.state === 'open', workflow)
+  const hideChannelAnswer = !ordinaryTicket && (workflow === undefined || hasActiveHumanTurn(data.state === 'open', workflow))
   const retryTicket = () => after(call('POST tickets/:id/retry', { id }).catch(failure => {
     throw failure instanceof ApiError && failure.details.code ? new Error(workflowErrorText(t, failure)) : failure
   }))

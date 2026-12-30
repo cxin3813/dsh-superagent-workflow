@@ -64,6 +64,76 @@ interface FrozenDelete {
 
 const BLANK_CANDIDATE = (): EditableCandidate => ({ provider: '', model: '', reasoningEffort: '', hintsText: '' })
 const BLANK_DRAFT = (): EditorDraft => ({ id: '', yaml: '', cap: 'read-only', candidates: [BLANK_CANDIDATE()] })
+const DRAFT_KEY_PREFIX = 'dsh-superagent/workflow-draft/'
+const CREATE_DRAFT_KEY = `${DRAFT_KEY_PREFIX}__new__`
+const detailDraftKey = (workflowKey: string): string => `${DRAFT_KEY_PREFIX}${workflowKey}`
+
+interface StoredDetailDraft {
+  baseRevision: number
+  baseVersion: number
+  baseDraft: EditorDraft
+  draft: EditorDraft
+}
+
+function isEditableCandidate(value: unknown): value is EditableCandidate {
+  if (!value || typeof value !== 'object') return false
+  const row = value as Partial<EditableCandidate>
+  return typeof row.provider === 'string' && typeof row.model === 'string'
+    && typeof row.reasoningEffort === 'string' && typeof row.hintsText === 'string'
+}
+
+function isEditorDraft(value: unknown): value is EditorDraft {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<EditorDraft>
+  return typeof item.id === 'string' && typeof item.yaml === 'string'
+    && (item.cap === 'read-only' || item.cap === 'accept-edits')
+    && Array.isArray(item.candidates) && item.candidates.length > 0
+    && item.candidates.every(isEditableCandidate)
+}
+
+function readStoredDetailDraft(workflowKey: string): StoredDetailDraft | undefined {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(detailDraftKey(workflowKey)) ?? 'null') as Partial<StoredDetailDraft> | null
+    if (!raw || !Number.isInteger(raw.baseRevision) || !Number.isInteger(raw.baseVersion)
+      || !isEditorDraft(raw.baseDraft) || !isEditorDraft(raw.draft)) return undefined
+    return sameDraft(raw.baseDraft, raw.draft) ? undefined : raw as StoredDetailDraft
+  } catch {
+    return undefined
+  }
+}
+
+function writeStoredDetailDraft(workflowKey: string, value: StoredDetailDraft | undefined): boolean {
+  try {
+    const key = detailDraftKey(workflowKey)
+    const had = sessionStorage.getItem(key) !== null
+    const keep = !!value && !sameDraft(value.baseDraft, value.draft)
+    if (keep) sessionStorage.setItem(key, JSON.stringify(value))
+    else sessionStorage.removeItem(key)
+    return had !== keep
+  } catch {
+    // Session draft persistence is best-effort; in-memory editing remains functional.
+    return false
+  }
+}
+
+function readStoredCreateDraft(): EditorDraft | undefined {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(CREATE_DRAFT_KEY) ?? 'null') as { draft?: unknown } | null
+    if (!raw || !isEditorDraft(raw.draft)) return undefined
+    return sameDraft(raw.draft, BLANK_DRAFT()) ? undefined : raw.draft
+  } catch {
+    return undefined
+  }
+}
+
+function writeStoredCreateDraft(draft: EditorDraft | undefined): void {
+  try {
+    if (draft && !sameDraft(draft, BLANK_DRAFT())) sessionStorage.setItem(CREATE_DRAFT_KEY, JSON.stringify({ draft }))
+    else sessionStorage.removeItem(CREATE_DRAFT_KEY)
+  } catch {
+    // Session draft persistence is best-effort; in-memory editing remains functional.
+  }
+}
 
 function fromCandidates(candidates: readonly WorkflowCandidate[]): EditableCandidate[] {
   if (candidates.length === 0) return [BLANK_CANDIDATE()]
@@ -358,6 +428,7 @@ interface DetailPaneProps {
   sources?: readonly SourceStatusRow[]
   catalog?: ModelCatalog
   onDirtyChange: (dirty: boolean) => void
+  onDraftChange: () => void
   onSelectWorkflow: (key: string) => void
   onBack: () => void
   onDeleted: () => void
@@ -365,14 +436,18 @@ interface DetailPaneProps {
 }
 
 function WorkflowDetailPane({
-  workflowKey, items, sources, catalog, onDirtyChange, onSelectWorkflow, onBack, onDeleted, reloadList,
+  workflowKey, items, sources, catalog, onDirtyChange, onDraftChange, onSelectWorkflow, onBack, onDeleted, reloadList,
 }: DetailPaneProps) {
   const { t, call, notify } = usePanel()
   const { restarts } = usePanelData()
   const [selectedVersion, setSelectedVersion] = useState<number | undefined>(undefined)
   const [applied, setApplied] = useState<WorkflowDetail>()
-  const [baseline, setBaseline] = useState<Baseline>()
-  const [draft, setDraft] = useState<EditorDraft>()
+  const [initialStored] = useState(() => readStoredDetailDraft(workflowKey))
+  const [baseline, setBaseline] = useState<Baseline | undefined>(() => initialStored
+    ? { revision: initialStored.baseRevision, version: initialStored.baseVersion, draft: initialStored.baseDraft }
+    : undefined)
+  const [draft, setDraft] = useState<EditorDraft | undefined>(() => initialStored?.draft)
+  const [restored, setRestored] = useState(() => !!initialStored)
   const [issues, setIssues] = useState<WorkflowIssue[]>([])
   const [checked, setChecked] = useState<WorkflowChecked>()
   const [actionError, setActionError] = useState<string>()
@@ -412,7 +487,18 @@ function WorkflowDetailPane({
   useEffect(() => { onDirtyChange(dirty) }, [dirty, onDirtyChange])
   useEffect(() => () => { onDirtyChange(false) }, [onDirtyChange])
 
-  // Sync baseline & draft when detail loads or updates while clean; never silently rebase dirty edits.
+  // Persist unsaved head edits in sessionStorage so tab switches, external navigation, and refreshes do not silently drop YAML drafts.
+  useEffect(() => {
+    if (!isHead || !baseline || !draft) return
+    const changed = sameDraft(draft, baseline.draft)
+      ? writeStoredDetailDraft(workflowKey, undefined)
+      : writeStoredDetailDraft(workflowKey, {
+        baseRevision: baseline.revision, baseVersion: baseline.version, baseDraft: baseline.draft, draft,
+      })
+    if (changed) onDraftChange()
+  }, [workflowKey, isHead, baseline, draft, onDraftChange])
+
+  // Sync baseline & draft when detail loads or updates while clean; never silently rebase dirty edits onto a newer remote revision.
   useEffect(() => {
     if (!detail) return
     const incoming = fromDetailDraft(detail.workflow.id, detail.draft)
@@ -432,9 +518,22 @@ function WorkflowDetailPane({
         || !sameDraft(baseline.draft, incoming)) {
         setBaseline({ revision: detail.workflow.revision, version: detail.selected.version, draft: incoming })
         setDraft(incoming)
+        setRestored(false)
       }
+      return
     }
-  }, [detail, isHead, baseline, draft, dirty])
+    if (sameDraft(draft, incoming)) {
+      setBaseline({ revision: detail.workflow.revision, version: detail.selected.version, draft: incoming })
+      setDraft(incoming)
+      setRestored(false)
+      setConflict(undefined)
+      if (writeStoredDetailDraft(workflowKey, undefined)) onDraftChange()
+      return
+    }
+    if (baseline.revision !== detail.workflow.revision && conflict?.latest.workflow.revision !== detail.workflow.revision) {
+      setConflict({ message: t('workflow.conflict'), latest: detail })
+    }
+  }, [detail, isHead, baseline, draft, dirty, conflict?.latest.workflow.revision, t, workflowKey])
 
   useEffect(() => {
     if (detail && isHead) setSourceChoice(detail.workflow.source ?? '')
@@ -443,6 +542,7 @@ function WorkflowDetailPane({
   const editDraft = (next: EditorDraft) => {
     validateSeq.current++
     setDraft(next)
+    setRestored(false)
     setChecked(undefined)
     setActionError(undefined)
   }
@@ -456,7 +556,9 @@ function WorkflowDetailPane({
       const converted = fromDetailDraft(next.workflow.id, next.draft)
       setBaseline({ revision: next.workflow.revision, version: next.selected.version, draft: converted })
       setDraft(converted)
+      setRestored(false)
       setChecked(undefined)
+      if (writeStoredDetailDraft(workflowKey, undefined)) onDraftChange()
     }
   }
 
@@ -633,6 +735,7 @@ function WorkflowDetailPane({
       try {
         await call('DELETE workflows/:key', { key: frozen.key, body: { revision: frozen.revision } })
         setDeleteModal(undefined)
+        writeStoredDetailDraft(frozen.key, undefined)
         notify(t('workflow.deletedDone', { id: frozen.id }))
         await reloadList()
         onDeleted()
@@ -653,6 +756,62 @@ function WorkflowDetailPane({
     setSelectedVersion(nextVersion)
   }
 
+  const modals = <>
+    <Modal open={!!approvalModal} onClose={() => setApprovalModal(undefined)} title={t('workflow.approveTitle')} closeLabel={t('close')}
+      description={approvalModal ? t('workflow.approveDesc', { id: approvalModal.id, version: approvalModal.version }) : undefined}
+      footer={<>
+        <Button variant="ghost" onClick={() => setApprovalModal(undefined)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={busy}
+          onClick={() => { if (approvalModal) void confirmApprove(approvalModal) }}>{t('confirm')}</Button>
+      </>}>
+      {approvalModal && <KeyValues rows={[
+        [t('workflow.cap'), capLabel(t, approvalModal.cap)],
+        [t('workflow.candidates'), <ul className="dt-plain-list">{approvalModal.candidates.map((item, idx) => <li key={idx}
+          className="dt-mono">{formatCandidate(item)}</li>)}</ul>],
+        [t('workflow.hash'), <span className="dt-mono dt-wf-hash">{approvalModal.sha256}</span>],
+        [t('workflow.specHash'), <span className="dt-mono dt-wf-hash">{approvalModal.specSha256}</span>],
+      ]} />}
+    </Modal>
+
+    <Modal open={!!revokeModal} onClose={() => setRevokeModal(undefined)} title={t('workflow.revokeTitle')} closeLabel={t('close')}
+      description={revokeModal ? t('workflow.revokeDesc', { id: revokeModal.id, version: revokeModal.version }) : undefined}
+      footer={<>
+        <Button variant="ghost" onClick={() => setRevokeModal(undefined)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={busy}
+          onClick={() => { if (revokeModal) void confirmRevoke(revokeModal) }}>{t('confirm')}</Button>
+      </>} />
+
+    <Modal open={!!unbindModal} onClose={() => setUnbindModal(undefined)} title={t('workflow.unbindTitle')} closeLabel={t('close')}
+      description={unbindModal ? t('workflow.unbindDesc', { source: sourceTitle(t, sources, unbindModal.source) }) : undefined}
+      footer={<>
+        <Button variant="ghost" onClick={() => setUnbindModal(undefined)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={busy}
+          onClick={() => { if (unbindModal) void confirmUnbind(unbindModal) }}>{t('confirm')}</Button>
+      </>} />
+
+    <Modal open={!!deleteModal} onClose={() => setDeleteModal(undefined)} title={t('workflow.deleteTitle')} closeLabel={t('close')}
+      description={deleteModal ? t('workflow.deleteDesc', { id: deleteModal.id }) : undefined}
+      footer={<>
+        <Button variant="ghost" onClick={() => setDeleteModal(undefined)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={busy}
+          onClick={() => { if (deleteModal) void confirmDelete(deleteModal) }}>{t('confirm')}</Button>
+      </>} />
+
+    <Modal open={!!pendingVersion} onClose={() => setPendingVersion(undefined)} title={t('workflow.discardTitle')} closeLabel={t('close')}
+      description={t('workflow.discardMessage')}
+      footer={<>
+        <Button variant="ghost" onClick={() => setPendingVersion(undefined)}>{t('cancel')}</Button>
+        <Button variant="primary" onClick={() => {
+          const target = pendingVersion?.target
+          setPendingVersion(undefined)
+          writeStoredDetailDraft(workflowKey, undefined)
+          setRestored(false)
+          if (baseline) setDraft(baseline.draft)
+          setSelectedVersion(target)
+        }}>{t('confirm')}</Button>
+      </>} />
+  </>
+
   if (!detail) {
     if (pollError instanceof ApiError && pollError.missing) {
       return <div className="dt-wf-detail">
@@ -664,6 +823,50 @@ function WorkflowDetailPane({
           <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
             onClick={() => { void reloadList().then(onBack) }}>{t('workflow.reload')}</Button>
         </div>
+      </div>
+    }
+    if (pollError instanceof ApiError && pollError.status === 409 && pollError.details.code === 'corruptSnapshot') {
+      const summary = items.find(item => item.key === workflowKey)
+      const summaryCanRevoke = !!summary && (summary.status === 'approved' || (summary.approvedAt !== null && summary.revokedAt === null))
+      return <div className="dt-wf-detail">
+        <div className="dt-wf-detail-head">
+          <div className="dt-actions">
+            <Button variant="ghost" size="sm" icon={<Icon name="chevron-left" />} onClick={onBack}>{t('workflow.backToList')}</Button>
+          </div>
+          {summary && <>
+            <div className="dt-row-title">
+              <Dot state={statusMeta(summary.status).dot} label={statusLabel(t, summary.status)} />
+              <h2 className="dt-wf-name">{summary.name || summary.id}</h2>
+              <Tag tone={statusMeta(summary.status).tone}>{statusLabel(t, summary.status)}</Tag>
+            </div>
+            <div className="dt-row-meta">
+              <span className="dt-mono">{summary.id}</span>
+              <span>{t('workflow.versionTag', { version: summary.version })}</span>
+              <span>{t('workflow.revisionTag', { revision: summary.revision })}</span>
+              <span>{t('workflow.source')}{t('labelSeparator')}{summary.source ? sourceTitle(t, sources, summary.source) : t('workflow.sourceUnbound')}</span>
+            </div>
+          </>}
+        </div>
+        <p className="dt-error" role="alert">{workflowErrorText(t, pollError)}</p>
+        {pollError.issues.length > 0 && <IssueList issues={pollError.issues} />}
+        {actionError && actionError !== workflowErrorText(t, pollError) && <p className="dt-error" role="alert">{actionError}</p>}
+        <div className="dt-actions">
+          <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
+            onClick={() => { void Promise.all([reloadDetail(), reloadList()]) }}>{t('workflow.reload')}</Button>
+          {summary && summaryCanRevoke && <Button variant="outline" size="sm" disabled={busy}
+            onClick={() => setRevokeModal({
+              key: summary.key, id: summary.id, revision: summary.revision, version: summary.version,
+            })}>{t('workflow.revoke')}</Button>}
+          {summary && summary.source && <Button variant="outline" size="sm" disabled={busy}
+            onClick={() => setUnbindModal({
+              key: summary.key, id: summary.id, revision: summary.revision, source: summary.source!,
+            })}>{t('workflow.unbind')}</Button>}
+          {summary && <Button variant="outline" size="sm" disabled={busy}
+            onClick={() => setDeleteModal({
+              key: summary.key, id: summary.id, revision: summary.revision,
+            })}>{t('remove')}</Button>}
+        </div>
+        {modals}
       </div>
     }
     if (pollError) {
@@ -758,7 +961,7 @@ function WorkflowDetailPane({
           })}>{t('workflow.revoke')}</Button>}
       </div>
     </div>
-    {dirty && <Hint>{t('workflow.unsavedHint')}</Hint>}
+    {dirty && <Hint>{t(restored ? 'workflow.draftRestored' : 'workflow.unsavedHint')}</Hint>}
 
     {conflict && <div className="dt-card dt-wf-conflict" role="alert">
       <div className="dt-error">{conflict.message}</div>
@@ -794,7 +997,11 @@ function WorkflowDetailPane({
       onDiscard={() => {
         if (!baseline) return
         validateSeq.current++
-        setDraft(baseline.draft)
+        writeStoredDetailDraft(workflowKey, undefined)
+        const latestDraft = detail ? fromDetailDraft(detail.workflow.id, detail.draft) : baseline.draft
+        if (detail) setBaseline({ revision: detail.workflow.revision, version: detail.selected.version, draft: latestDraft })
+        setDraft(latestDraft)
+        setRestored(false)
         setIssues([])
         setChecked(undefined)
         setActionError(undefined)
@@ -841,57 +1048,7 @@ function WorkflowDetailPane({
         onClick={() => setDeleteModal({ key: workflow.key, id: workflow.id, revision: workflow.revision })}>{t('remove')}</Button>
     </div>
 
-    <Modal open={!!approvalModal} onClose={() => setApprovalModal(undefined)} title={t('workflow.approveTitle')} closeLabel={t('close')}
-      description={approvalModal ? t('workflow.approveDesc', { id: approvalModal.id, version: approvalModal.version }) : undefined}
-      footer={<>
-        <Button variant="ghost" onClick={() => setApprovalModal(undefined)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={busy}
-          onClick={() => { if (approvalModal) void confirmApprove(approvalModal) }}>{t('confirm')}</Button>
-      </>}>
-      {approvalModal && <KeyValues rows={[
-        [t('workflow.cap'), capLabel(t, approvalModal.cap)],
-        [t('workflow.candidates'), <ul className="dt-plain-list">{approvalModal.candidates.map((item, idx) => <li key={idx}
-          className="dt-mono">{formatCandidate(item)}</li>)}</ul>],
-        [t('workflow.hash'), <span className="dt-mono dt-wf-hash">{approvalModal.sha256}</span>],
-        [t('workflow.specHash'), <span className="dt-mono dt-wf-hash">{approvalModal.specSha256}</span>],
-      ]} />}
-    </Modal>
-
-    <Modal open={!!revokeModal} onClose={() => setRevokeModal(undefined)} title={t('workflow.revokeTitle')} closeLabel={t('close')}
-      description={revokeModal ? t('workflow.revokeDesc', { id: revokeModal.id, version: revokeModal.version }) : undefined}
-      footer={<>
-        <Button variant="ghost" onClick={() => setRevokeModal(undefined)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={busy}
-          onClick={() => { if (revokeModal) void confirmRevoke(revokeModal) }}>{t('confirm')}</Button>
-      </>} />
-
-    <Modal open={!!unbindModal} onClose={() => setUnbindModal(undefined)} title={t('workflow.unbindTitle')} closeLabel={t('close')}
-      description={unbindModal ? t('workflow.unbindDesc', { source: sourceTitle(t, sources, unbindModal.source) }) : undefined}
-      footer={<>
-        <Button variant="ghost" onClick={() => setUnbindModal(undefined)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={busy}
-          onClick={() => { if (unbindModal) void confirmUnbind(unbindModal) }}>{t('confirm')}</Button>
-      </>} />
-
-    <Modal open={!!deleteModal} onClose={() => setDeleteModal(undefined)} title={t('workflow.deleteTitle')} closeLabel={t('close')}
-      description={deleteModal ? t('workflow.deleteDesc', { id: deleteModal.id }) : undefined}
-      footer={<>
-        <Button variant="ghost" onClick={() => setDeleteModal(undefined)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={busy}
-          onClick={() => { if (deleteModal) void confirmDelete(deleteModal) }}>{t('confirm')}</Button>
-      </>} />
-
-    <Modal open={!!pendingVersion} onClose={() => setPendingVersion(undefined)} title={t('workflow.discardTitle')} closeLabel={t('close')}
-      description={t('workflow.discardMessage')}
-      footer={<>
-        <Button variant="ghost" onClick={() => setPendingVersion(undefined)}>{t('cancel')}</Button>
-        <Button variant="primary" onClick={() => {
-          const target = pendingVersion?.target
-          setPendingVersion(undefined)
-          if (baseline) setDraft(baseline.draft)
-          setSelectedVersion(target)
-        }}>{t('confirm')}</Button>
-      </>} />
+    {modals}
   </div>
 }
 
@@ -905,7 +1062,9 @@ interface CreatePaneProps {
 
 function WorkflowCreatePane({ catalog, onDirtyChange, onCreated, onCancel, reloadList }: CreatePaneProps) {
   const { t, call, notify } = usePanel()
-  const [draft, setDraft] = useState<EditorDraft>(BLANK_DRAFT)
+  const [initialStored] = useState(() => readStoredCreateDraft())
+  const [draft, setDraft] = useState<EditorDraft>(() => initialStored ?? BLANK_DRAFT())
+  const [restored, setRestored] = useState(() => !!initialStored)
   const [issues, setIssues] = useState<WorkflowIssue[]>([])
   const [checked, setChecked] = useState<WorkflowChecked>()
   const [actionError, setActionError] = useState<string>()
@@ -916,10 +1075,12 @@ function WorkflowCreatePane({ catalog, onDirtyChange, onCreated, onCancel, reloa
   const dirty = !sameDraft(draft, BLANK_DRAFT())
   useEffect(() => { onDirtyChange(dirty) }, [dirty, onDirtyChange])
   useEffect(() => () => { onDirtyChange(false) }, [onDirtyChange])
+  useEffect(() => { writeStoredCreateDraft(dirty ? draft : undefined) }, [dirty, draft])
 
   const editDraft = (next: EditorDraft) => {
     validateSeq.current++
     setDraft(next)
+    setRestored(false)
     setChecked(undefined)
     setActionError(undefined)
   }
@@ -966,6 +1127,7 @@ function WorkflowCreatePane({ catalog, onDirtyChange, onCreated, onCancel, reloa
       try {
         const created = await call('POST workflows', { body: payload })
         setIssues([])
+        writeStoredCreateDraft(undefined)
         notify(t('saved'))
         await reloadList()
         onCreated(created)
@@ -988,6 +1150,7 @@ function WorkflowCreatePane({ catalog, onDirtyChange, onCreated, onCancel, reloa
       </div>
       <div className="dt-row-title"><h2 className="dt-wf-name">{t('workflow.new')}</h2></div>
     </div>
+    {dirty && <Hint>{t(restored ? 'workflow.draftRestored' : 'workflow.unsavedHint')}</Hint>}
     <WorkflowEditorForm
       creating
       draft={draft}
@@ -1017,9 +1180,20 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
   const [lastSelected, setLastSelected] = useState<string | undefined>(selectedKey)
   const [dirty, setDirty] = useState(false)
   const [pendingMove, setPendingMove] = useState<() => void>()
+  const [, setDraftTick] = useState(0)
+  const syncDraftBadges = useRef(() => setDraftTick(tick => tick + 1)).current
 
   useEffect(() => { call('GET models').then(setCatalog, () => {}) }, [call, restarts])
   useEffect(() => { if (selectedKey) { setCreating(false); setLastSelected(selectedKey) } }, [selectedKey])
+  useEffect(() => {
+    if (!dirty) return
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => { window.removeEventListener('beforeunload', onBeforeUnload) }
+  }, [dirty])
 
   const guardMove = (action: () => void) => {
     if (dirty) { setPendingMove(() => action); return }
@@ -1045,6 +1219,7 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
   const items = listData?.items ?? []
   const detailOpen = creating || !!selectedKey
   const highlightedKey = selectedKey ?? lastSelected
+  const hasCreateDraft = readStoredCreateDraft() !== undefined
 
   return <div className="dt-wf-layout" data-view={detailOpen ? 'detail' : 'list'}>
     <div className="dt-wf-list-pane">
@@ -1052,6 +1227,16 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
         <h2 className="dt-status-title">{t('tab.workflows')}<span className="dt-count">{listData ? items.length : ''}</span></h2>
         <Button variant="primary" size="sm" icon={<Icon name="plus" size={14} />} onClick={openCreate}>{t('workflow.new')}</Button>
       </div>
+      {!creating && !selectedKey && hasCreateDraft && <div className="dt-banner" role="status">
+        <span>{t('workflow.createDraftBanner')}</span>
+        <div className="dt-banner-actions">
+          <Button variant="primary" size="sm" onClick={() => setCreating(true)}>{t('workflow.resumeDraft')}</Button>
+          <Button variant="ghost" size="sm" onClick={() => {
+            writeStoredCreateDraft(undefined)
+            setDraftTick(tick => tick + 1)
+          }}>{t('workflow.discardAction')}</Button>
+        </div>
+      </div>}
       {!listData && <LoadState error={listError} loading />}
       {listError && listData && <div className="dt-banner dt-danger" role="alert">
         <span>{workflowErrorText(t, listError)}</span>
@@ -1075,6 +1260,7 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
           const style = statusMeta(item.status)
           const active = !creating && highlightedKey === item.key
           const blockedSource = !!item.source && item.status !== 'approved'
+          const hasDraft = readStoredDetailDraft(item.key) !== undefined
           return <li key={item.key} className={`dt-row dt-link dt-wf-item${active ? ' dt-wf-item-active' : ''}`}>
             <Dot state={style.dot} label={statusLabel(t, item.status)} />
             <div className="dt-row-main">
@@ -1082,6 +1268,7 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
                 <button type="button" className="dt-open" aria-current={active ? 'true' : undefined}
                   onClick={() => openWorkflow(item.key)}>{item.name || item.id}</button>
                 <Tag tone={style.tone}>{statusLabel(t, item.status)}</Tag>
+                {hasDraft && <Tag tone="warning">{t('workflow.unsavedTag')}</Tag>}
               </div>
               <div className="dt-row-meta">
                 <span className="dt-mono">{item.id}</span>
@@ -1115,6 +1302,7 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
         sources={sources}
         catalog={catalog}
         onDirtyChange={setDirty}
+        onDraftChange={syncDraftBadges}
         onSelectWorkflow={openWorkflow}
         onBack={backToList}
         onDeleted={() => {
@@ -1132,6 +1320,9 @@ export function WorkflowsPage({ selectedKey }: { selectedKey?: string }) {
         <Button variant="primary" onClick={() => {
           const action = pendingMove
           setPendingMove(undefined)
+          if (creating) writeStoredCreateDraft(undefined)
+          else if (selectedKey) writeStoredDetailDraft(selectedKey, undefined)
+          setDraftTick(tick => tick + 1)
           setDirty(false)
           action?.()
         }}>{t('confirm')}</Button>

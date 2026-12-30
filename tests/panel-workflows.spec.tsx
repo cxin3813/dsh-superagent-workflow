@@ -402,3 +402,146 @@ it('freezes approval modal target against background changes, ignores late stale
   await click(find(zh.confirm))
   expect(text()).toContain('wf-b')
 })
+
+it('preserves unsaved workflow drafts across tab switches and remounts, guards beforeunload, and never silently rebases when remote revision moves', async () => {
+  const originalDetail = makeDetail({ key: KEY_1, id: 'draft-wf', name: 'Draft WF', revision: 2, version: 1, status: 'pending' })
+  const latestDetail = makeDetail(
+    { key: KEY_1, id: 'draft-wf', name: 'Server Latest', revision: 3, version: 2, status: 'pending' },
+    { yaml: yamlOf('Server Latest') },
+  )
+  server.workflowDetails[KEY_1] = originalDetail
+
+  at({ page: 'workflows', id: KEY_1 })
+  await mount(zh)
+
+  // Edit YAML and candidate model -> marks dirty and activates beforeunload guard.
+  const localYaml = yamlOf('Unsaved Across Tabs')
+  await type(field<HTMLTextAreaElement>(zh['workflow.yaml']), localYaml)
+  await type(field<HTMLInputElement>(zh['workflow.candidateModel']), 'custom-model')
+
+  const unloadEvent = new Event('beforeunload', { cancelable: true })
+  window.dispatchEvent(unloadEvent)
+  expect(unloadEvent.defaultPrevented).toBe(true)
+
+  // Switch to Settings tab and back to Workflows tab -> draft survives without silent loss.
+  await click(tab(zh['tab.settings']))
+  await click(tab(zh['tab.workflows']))
+  expect(text()).toContain(zh['workflow.unsavedTag'])
+
+  await click('Draft WF')
+  expect(field<HTMLTextAreaElement>(zh['workflow.yaml']).value).toBe(localYaml)
+  expect(field<HTMLInputElement>(zh['workflow.candidateModel']).value).toBe('custom-model')
+  expect(text()).toContain(zh['workflow.draftRestored'])
+
+  // Switch away to Settings while another operator advances the server to revision 3, then return.
+  await click(tab(zh['tab.settings']))
+  server.workflowDetails[KEY_1] = latestDetail
+  await click(tab(zh['tab.workflows']))
+  await click('Server Latest')
+
+  // Local draft is preserved AND conflict comparison card appears with latest server content.
+  expect(field<HTMLTextAreaElement>(zh['workflow.yaml']).value).toBe(localYaml)
+  expect(text()).toContain(zh['workflow.conflict'])
+  expect(text()).toContain('Server Latest')
+
+  // Remounting (page refresh) on the same workflow route still restores the draft and conflict without rebasing.
+  await remount(zh)
+  expect(field<HTMLTextAreaElement>(zh['workflow.yaml']).value).toBe(localYaml)
+  expect(text()).toContain(zh['workflow.conflict'])
+
+  // Saving directly without adopting the latest lock STILL sends stale revision 2 -> 409, never silently overwriting lock!
+  await click(zh['workflow.saveAction'])
+  const putsBeforeContinue = server.requests.filter(r => r.method === 'PUT' && r.path === `workflows/${KEY_1}`)
+  expect(putsBeforeContinue).toHaveLength(1)
+  expect(putsBeforeContinue[0]!.body).toMatchObject({ revision: 2, yaml: localYaml })
+  expect(field<HTMLTextAreaElement>(zh['workflow.yaml']).value).toBe(localYaml)
+
+  // Explicitly choose "Continue editing on latest" and then save -> submits revision 3 and clears stored draft.
+  await click(zh['workflow.continueEditing'])
+  await click(zh['workflow.saveAction'])
+  const putsAfterContinue = server.requests.filter(r => r.method === 'PUT' && r.path === `workflows/${KEY_1}`)
+  expect(putsAfterContinue).toHaveLength(2)
+  expect(putsAfterContinue[1]!.body).toMatchObject({ revision: 3, yaml: localYaml })
+  expect(server.workflowDetails[KEY_1]!.workflow.revision).toBe(4)
+  expect(all('.dt-wf-list-pane .dt-tag').map(el => el.textContent)).not.toContain(zh['workflow.unsavedTag'])
+  expect(sessionStorage.getItem(`dsh-superagent/workflow-draft/${KEY_1}`)).toBeNull()
+
+  const cleanUnload = new Event('beforeunload', { cancelable: true })
+  window.dispatchEvent(cleanUnload)
+  expect(cleanUnload.defaultPrevented).toBe(false)
+
+  // New workflow draft also survives tab switch and remount, and can be resumed or discarded.
+  await click(all('button').find(btn => btn.textContent?.trim() === zh['workflow.new'])!)
+  await type(field<HTMLInputElement>(zh['workflow.id']), 'new-draft-flow')
+  await type(field<HTMLTextAreaElement>(zh['workflow.yaml']), yamlOf('New Draft Flow'))
+  await click(tab(zh['tab.settings']))
+  await click(tab(zh['tab.workflows']))
+  expect(text()).toContain(zh['workflow.createDraftBanner'])
+  await click(zh['workflow.resumeDraft'])
+  expect(field<HTMLInputElement>(zh['workflow.id']).value).toBe('new-draft-flow')
+  expect(field<HTMLTextAreaElement>(zh['workflow.yaml']).value).toBe(yamlOf('New Draft Flow'))
+
+  // Remount preserves the restored draft until explicitly discarded.
+  await click(zh['workflow.backToList'])
+  await click(find(zh.confirm))
+  expect(text()).not.toContain(zh['workflow.createDraftBanner'])
+})
+
+it('allows revoking approval and unbinding source from summary when detail returns 409 corruptSnapshot', async () => {
+  server.workflowDetails[KEY_1] = makeDetail({
+    key: KEY_1,
+    id: 'corrupt-wf',
+    name: 'Corrupt WF',
+    revision: 5,
+    version: 2,
+    status: 'approved',
+    approvedAt: '2026-09-23T00:00:00Z',
+    source: 'feishu',
+  })
+
+  server.respondToWorkflow = async req => {
+    if (req.method === 'GET' && req.path === `workflows/${KEY_1}`) {
+      return { status: 409, body: { error: 'Stored version is corrupt', code: 'corruptSnapshot' } }
+    }
+    if (req.method === 'POST' && req.path === `workflows/${KEY_1}/revoke`) {
+      const current = server.workflowDetails[KEY_1]!
+      const updated = { ...current.workflow, status: 'revoked' as const, revokedAt: '2026-09-24T00:00:00Z', revision: current.workflow.revision + 1 }
+      server.workflowDetails[KEY_1] = { ...current, workflow: updated, selected: updated }
+      return { status: 409, body: { error: 'Approval revoked; workflow version cannot be decoded', code: 'corruptSnapshot' } }
+    }
+    if (req.method === 'PUT' && req.path === `workflows/${KEY_1}/source`) {
+      const current = server.workflowDetails[KEY_1]!
+      const updated = { ...current.workflow, source: null, revision: current.workflow.revision + 1 }
+      server.workflowDetails[KEY_1] = { ...current, workflow: updated, selected: updated }
+      return { status: 409, body: { error: 'Source unbound; workflow version cannot be decoded', code: 'corruptSnapshot' } }
+    }
+    return undefined
+  }
+
+  at({ page: 'workflows', id: KEY_1 })
+  await mount(zh)
+
+  expect(text()).toContain(zh['workflow.error.corruptSnapshot'])
+  expect(find(zh['workflow.revoke'])).toBeTruthy()
+  expect(find(zh['workflow.unbind'])).toBeTruthy()
+
+  // Revoke approval from the corruptSnapshot fallback view.
+  await click(zh['workflow.revoke'])
+  await click(find(zh.confirm))
+  expect(server.requests.find(r => r.method === 'POST' && r.path === `workflows/${KEY_1}/revoke`)).toEqual({
+    method: 'POST',
+    path: `workflows/${KEY_1}/revoke`,
+    body: { revision: 5, version: 2 },
+  })
+  expect(all('button').some(btn => btn.textContent?.trim() === zh['workflow.revoke'])).toBe(false)
+
+  // Unbind source from the corruptSnapshot fallback view using updated revision 6.
+  await click(zh['workflow.unbind'])
+  await click(find(zh.confirm))
+  expect(server.requests.find(r => r.method === 'PUT' && r.path === `workflows/${KEY_1}/source`)).toEqual({
+    method: 'PUT',
+    path: `workflows/${KEY_1}/source`,
+    body: { revision: 6, source: null },
+  })
+  expect(all('button').some(btn => btn.textContent?.trim() === zh['workflow.unbind'])).toBe(false)
+})
