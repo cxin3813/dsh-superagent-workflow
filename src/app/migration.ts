@@ -1,5 +1,5 @@
 /**
- * Migrates schema 10→11→12 databases in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates schema 10→11→12→13 databases in a single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
@@ -17,7 +17,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -133,6 +133,27 @@ export function migrateTo12(store: Store): void {
         PRIMARY KEY(assignment_id,round),
         UNIQUE(session_id)
       );
+    `)
+  })
+}
+/** Create idempotent schema 13 workflow batch journal table and indexes for parallel checkpoints, Git publication, and cleanup. */
+export function migrateTo13(store: Store): void {
+  step('the workflow batch journal', () => {
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS workflow_batches (
+        assignment_id TEXT NOT NULL REFERENCES workflow_runs(assignment_id),
+        first_round INTEGER NOT NULL CHECK(first_round > 0),
+        batch_id TEXT NOT NULL UNIQUE,
+        checkpoint TEXT NOT NULL CHECK(json_valid(checkpoint)),
+        resolution TEXT NOT NULL
+          CHECK(resolution IN ('active','applied','discarded','inspect')),
+        cleanup_pending INTEGER NOT NULL CHECK(cleanup_pending IN (0,1)),
+        PRIMARY KEY(assignment_id, first_round)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS workflow_batch_active
+        ON workflow_batches(assignment_id) WHERE resolution='active';
+      CREATE INDEX IF NOT EXISTS workflow_batch_cleanup
+        ON workflow_batches(assignment_id,first_round) WHERE cleanup_pending=1;
     `)
   })
 }

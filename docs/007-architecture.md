@@ -173,12 +173,12 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `launch` | DshExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
+| `launch` | DshExecutor | Launches a pending Assignment or delegates a workflow step turn launch (`StepLaunch`) to `WorkflowExecutor`: prepare command, Session, and prompt message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
 | `delivery` | DshExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
-| `workflow` | WorkflowExecutor | Advances, delivers to, or settles a workflow-bound Assignment's active round | 8 (4 for urgent cleanup/expiry while paused) | 2 s doubling to 60 s; launches and deliveries held by pause or full slots retry as `Later` |
+| `workflow` | WorkflowExecutor | Coordinates a workflow Assignment's active batch: step admission, follow-up delivery, settling/audit, trial integration, local Git publication, and cleanup | 8 (4 for urgent settling, cleanup, or expiry while paused) | 2 s doubling to 60 s; admission and deliveries held by pause or full slots retry as `Later` |
 
 Each kind has a health entry under its name. It reports an error once one of its effects failed three times in a row, except `delivery`, whose failures show on their Ticket instead. Relays keep their order, and so do notices; a failed one holds back the later ones of its kind.
 
@@ -324,8 +324,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, `store.workflows`, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
-| `src/app/workflow-store.ts` | `SqliteWorkflowStore`: SQLite queries, row validation, session reverse-lookup and optimistic updates for workflow bindings, runs and step attempts on the shared Store connection |
-| `src/app/migration.ts` | The schema 10→11→12 migrations: converts schema 10 records once and creates the idempotent schema 12 workflow tables |
+| `src/app/workflow-store.ts` | `SqliteWorkflowStore`: SQLite queries, row validation, session reverse-lookup, batch journal persistence, and optimistic updates for workflow bindings, runs, step attempts, and batches on the shared Store connection |
+| `src/app/migration.ts` | The schema 10→11→12→13 migrations: converts schema 10 records once and creates the idempotent schema 12 workflow tables and schema 13 workflow batch journal |
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
@@ -358,8 +358,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/dispatching.ts` | `DispatchingExecutor` and `WorkflowBranch`: synchronous `Executor` port routing between the default executor and an optional workflow branch |
-| `src/executor/workflow/contracts.ts` | Workflow catalog/snapshot schemas, Phase 2 capability checks, `ReportArgs`/`Decision`/`StepBinding` contracts, and router wire-state codecs |
-| `src/executor/workflow/executor.ts` | `WorkflowExecutor`: single-ticket serial workflow runtime owning `workflow_runs`/`workflow_steps` writes, step sessions, `report_step`, human decisions, deadlines, and restart recovery |
+| `src/executor/workflow/contracts.ts` | Workflow catalog/snapshot schemas, Phase 3 capability checks, `ReportArgs`/`Decision`/`StepBinding`/`BatchRecord`/`StepLaunch` contracts, and parallel router wire-state codecs |
+| `src/executor/workflow/git-lanes.ts` | Isolated Git worktree lane manager (`gitLanes`), `allowed_paths` segment-DP matcher, temporary-index auditing, deterministic trial integration, single-shot CAS publication, and ownership-verified cleanup |
+| `src/executor/workflow/executor.ts` | `WorkflowExecutor`: parallel workflow runtime owning `workflow_runs`/`workflow_steps`/`workflow_batches` writes, per-turn `WorkerSlots` admission, Git lane orchestration, `report_step`, human decisions, deadlines, and restart recovery |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/workflow/schema.ts` | Format 2 workflow YAML 1.2 single-document parser (`parseWorkflowYaml`) and strict Zod v4 schema (`WorkflowSchema`, `StepSchema`, `BranchSchema`) |
 | `src/workflow/model.ts` | Pure workflow graph model, `allowedPath` lexical predicate, route classification, DAG invariants and `inspectGraph` |
@@ -432,6 +433,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workflow-selector.spec.ts` | Independent reviewer selection (`review_of`) and `model_hint` preference ordering |
 | `tests/workflow-report.spec.ts` | Workflow state serialization, `report_step` validation, per-step model selection/isolation, and tool permission guards |
 | `tests/workflow-executor.spec.ts` | End-to-end serial `WorkflowExecutor` lifecycle on a simulated host: dispatch, input/auto/review/done, send-back/limits, HTTP decisions, concurrency, cancellation, and crash/restart recovery |
+| `tests/workflow-git-lanes.spec.ts` | Real-Git unit and integration tests for `git-lanes.ts`: `allowed_paths` matching, temporary-index auditing, gitlink/symlink safety, sequential trial integration, conflict blocking, CAS publication, and ownership-verified cleanup |
+| `tests/workflow-parallel.spec.ts` | End-to-end parallel `WorkflowExecutor` + SQLite + real-Git integration tests: fan-out/join, shared `WorkerSlots` fairness, permission narrowing, sibling cancellation, publication crash windows, and orphan lane cleanup |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
@@ -449,7 +452,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
-| `tests/migration.spec.ts` | The schema 10→11→12 migrations: every stored record in its current shape, workflow tables, atomic rollback, and refusal of unsupported schemas |
+| `tests/migration.spec.ts` | The schema 10→11→12→13 migrations: every stored record in its current shape, workflow tables and batch journal, atomic rollback, and refusal of unsupported schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
@@ -483,6 +486,7 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `workflow_bindings` | Immutable compiled workflow plan snapshot bound to a Ticket (`ticket_id`, `workflow_id`, `plan`) at acceptance time | Runtime (`prepareTicket`) |
 | `workflow_runs` | Per-Assignment workflow execution state (`assignment_id`, `ticket_id`, `workflow_id`, `phase`, optimistic `revision`, router `state`, virtual `current_step`/`current_round`/`rounds`, `started_at`, `deadline`, `error`) with a partial unique live-run index per Ticket | WorkflowExecutor |
 | `workflow_steps` | Per-round step attempts (`assignment_id`, `round`, `step_id`, `binding`, virtual unique `session_id`, `output`, `decision`, `review`, `routed`, `updated_at`) | WorkflowExecutor |
+| `workflow_batches` | Per-batch execution checkpoint, Git publication state (`none`/`needs_base`/`open`/`prepared`/`publishing`), resolution (`active`/`applied`/`discarded`/`inspect`), and `cleanup_pending` flag with a partial unique active index per Assignment | WorkflowExecutor |
 | `kv` | Every other record, by key | The part that names it |
 
 A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.
@@ -505,7 +509,7 @@ Read caches use bounded in-memory `TextCache` instances and are lost on restart.
 
 Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
 
-`SCHEMA_VERSION` only increases (currently 12). A database of a newer version refuses to start; `src/app/migration.ts` upgrades schema 10 through schema 11 and schema 12 (or schema 11 directly to schema 12) in a single atomic transaction at startup, and refuses databases older than schema 10.
+`SCHEMA_VERSION` only increases (currently 13). A database of a newer version refuses to start; `src/app/migration.ts` upgrades schema 10 through schema 11, 12, and 13 (or schema 11/12 directly to schema 13) in a single atomic transaction at startup, and refuses databases older than schema 10.
 
 ## Model-facing interfaces
 

@@ -151,7 +151,7 @@ describe('workflow state serialization & catalog validation', () => {
       .toThrow(WorkflowCorruptError)
   })
 
-  it('serializes Plan via Definition (not Graph) and rejects unsupported Phase 2 capabilities on catalog load', () => {
+  it('serializes Plan via Definition (not Graph), enables Phase 3 parallel & editable allowed_paths, and still rejects collab/attachments/duplicates', () => {
     const plan = compile({
       id: 'wf-branch',
       source: 'feishu',
@@ -167,13 +167,30 @@ describe('workflow state serialization & catalog validation', () => {
     const rehydrated = deserializePlan(raw)
     expect(rehydrated.definition.entry).toBe('build')
 
-    // Reject parallel targets (even on an unselected branch), collab mode, allow_attachments, editable allowed_paths, duplicate id/source.
-    const badCases: [string, unknown][] = [
-      ['parallel targets', [{
-        id: 'par', source: 'feishu', cap: 'read-only',
+    // Phase 3 accepts parallel next / branches[].to and editable allowed_paths on load and snapshot restore.
+    const goodCases: [string, unknown][] = [
+      ['parallel next & branches', [{
+        id: 'par', source: 'feishu', cap: 'accept-edits',
         candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
-        yaml: 'format: 2\nname: P\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    branches:\n      - label: ok\n        end: done\n      - label: fan\n        to: [b, c]\n  - id: b\n    name: B\n    prompt: P\n    next: done\n  - id: c\n    name: C\n    prompt: P\n    next: done\n',
+        yaml: 'format: 2\nname: P\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    branches:\n      - label: ok\n        end: done\n      - label: fan\n        to: [b, c]\n  - id: b\n    name: B\n    prompt: P\n    options: { permission: accept-edits, allowed_paths: ["src/**"] }\n    next: done\n  - id: c\n    name: C\n    prompt: P\n    next: done\n',
       }]],
+      ['editable allowed_paths', [{
+        id: 'ap', source: 'feishu', cap: 'accept-edits',
+        candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+        yaml: 'format: 2\nname: AP\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    options: { permission: accept-edits, allowed_paths: ["src/**"] }\n    next: done\n',
+      }]],
+    ]
+    for (const [label, payload] of goodCases) {
+      const dir = tempDir('wf-good-catalog-')
+      writeFileSync(join(dir, 'workflows.json'), JSON.stringify(payload))
+      const loaded = loadWorkflowCatalog(dir)
+      expect(loaded.size, label).toBe(1)
+      const first = [...loaded.values()][0]!
+      expect(deserializePlan(JSON.parse(serializePlan(first))).id).toBe(first.id)
+    }
+
+    // Still reject collab mode, allow_attachments, invalid allowed_paths, duplicate id/source.
+    const badCases: [string, unknown][] = [
       ['collab mode', [{
         id: 'col', source: 'feishu', cap: 'read-only',
         candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
@@ -184,14 +201,18 @@ describe('workflow state serialization & catalog validation', () => {
         candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
         yaml: 'format: 2\nname: A\ndescription: D\nsteps:\n  - id: a\n    name: A\n    mode: input\n    input: { allow_attachments: true }\n    prompt: P\n    next: done\n',
       }]],
-      ['editable allowed_paths', [{
-        id: 'ap', source: 'feishu', cap: 'accept-edits',
+      ['invalid allowed_paths', [{
+        id: 'bad-path', source: 'feishu', cap: 'accept-edits',
         candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
-        yaml: 'format: 2\nname: AP\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    options: { permission: accept-edits, allowed_paths: ["src/**"] }\n    next: done\n',
+        yaml: 'format: 2\nname: BP\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    options: { permission: accept-edits, allowed_paths: ["../escape"] }\n    next: done\n',
       }]],
       ['duplicate source', [
         { id: 'w1', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W1\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
         { id: 'w2', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W2\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
+      ]],
+      ['duplicate id', [
+        { id: 'same', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W1\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
+        { id: 'same', source: 'github', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }], yaml: 'format: 2\nname: W2\ndescription: D\nsteps:\n  - id: a\n    name: A\n    prompt: P\n    next: done\n' },
       ]],
     ]
     for (const [label, payload] of badCases) {
@@ -201,6 +222,62 @@ describe('workflow state serialization & catalog validation', () => {
     }
     // Missing workflows.json returns an empty catalog.
     expect(loadWorkflowCatalog(tempDir('wf-missing-')).size).toBe(0)
+  })
+
+  it('round-trips parallel partial received wire state and rejects out-of-order, full, duplicate, or over-parallel states', () => {
+    const parallelGraph = parseWorkflowYaml(`format: 2
+name: Parallel
+description: Fan-out codec test
+limits:
+  parallel: 2
+steps:
+  - id: start
+    name: Start
+    prompt: Start
+    next: [a, b]
+  - id: a
+    name: A
+    prompt: A
+    next: join
+  - id: b
+    name: B
+    prompt: B
+    next: join
+  - id: join
+    name: Join
+    prompt: Join
+    next: done
+`)
+    let s = begin(parallelGraph).state
+    s = advance(parallelGraph, s, { kind: 'reported', report: { step: 'start', round: 1 } }).state
+    expect(s.batch).toEqual([{ step: 'a', round: 2 }, { step: 'b', round: 3 }])
+    // Partial report: b finishes first; router keeps received ordered by batch.
+    const partial = advance(parallelGraph, s, { kind: 'reported', report: { step: 'b', round: 3 } }).state
+    const wire = JSON.parse(JSON.stringify(encode(partial))) as Record<string, unknown>
+    const restored = decode(wire, parallelGraph)
+    expect(restored.received).toEqual([{ step: 'b', round: 3 }])
+    // Advancing restored state with a#2 matches uninterrupted advance identically.
+    const directNext = advance(parallelGraph, partial, { kind: 'reported', report: { step: 'a', round: 2 } })
+    const restoredNext = advance(parallelGraph, restored, { kind: 'reported', report: { step: 'a', round: 2 } })
+    expect(encode(restoredNext.state)).toEqual(encode(directNext.state))
+
+    // Reject full received (equal to batch length).
+    expect(() => decode({ ...wire, received: [{ step: 'a', round: 2 }, { step: 'b', round: 3 }] }, parallelGraph)).toThrow(WorkflowCorruptError)
+    // Reject out-of-declaration-order batch.
+    expect(() => decode({ ...wire, batch: [{ step: 'b', round: 2 }, { step: 'a', round: 3 }], received: [] }, parallelGraph)).toThrow(WorkflowCorruptError)
+    // Reject non-consecutive rounds.
+    expect(() => decode({ ...wire, rounds: 4, batch: [{ step: 'a', round: 2 }, { step: 'b', round: 4 }], received: [] }, parallelGraph)).toThrow(WorkflowCorruptError)
+    // Reject received referencing non-batch turn.
+    expect(() => decode({ ...wire, received: [{ step: 'join', round: 4 }] }, parallelGraph)).toThrow(WorkflowCorruptError)
+    // Reject exceeding limits.parallel (parallel=2, batch=3).
+    expect(() => decode({
+      status: { kind: 'running' },
+      rounds: 3,
+      batch: [{ step: 'start', round: 1 }, { step: 'a', round: 2 }, { step: 'b', round: 3 }],
+      received: [],
+      completed: [],
+      backs: [],
+    }, parallelGraph)).toThrow(WorkflowCorruptError)
   })
 
   it('rejects completed references pointing to unrouted or mismatched workflow_steps rows', () => {

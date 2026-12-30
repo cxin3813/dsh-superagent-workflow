@@ -3,9 +3,11 @@
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
+import { spawn as nodeSpawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../../src/app/runtime.ts'
@@ -31,7 +33,13 @@ export function feishu(id: string, text: string, overrides: Record<string, unkno
 type RegisteredTool = { name: string; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 type FakeAgent = {
   id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
-  session: { id: string; snapshotEvents: () => { type: string; data: unknown }[]; requestHeader: () => unknown; append: Mock }
+  session: {
+    id: string
+    header?: { id: string; cwd?: string; version: number; createdAt: number; parentSession?: string; agentPreset?: string }
+    snapshotEvents: () => { type: string; data: unknown }[]
+    requestHeader: () => unknown
+    append: Mock
+  }
   cancel: Mock; inject: Mock<(message: UserMessage) => void>; steer: Mock<(message: UserMessage) => void>; followup: Mock<(message: UserMessage) => void>
 }
 /** A text message, as DSH's job tools and subagents send their notices. */
@@ -132,6 +140,13 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
 
+export interface PermissionPresetsFixtureConfig {
+  readonly defaultPreset: string
+  readonly presets: Record<string, { sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'; approval: 'ask' | 'never' }>
+  /** Optional projected sandbox values for sessions whose current preset is `'custom'`. */
+  readonly customSandbox?: ReadonlyMap<string, 'read-only' | 'workspace-write' | 'danger-full-access'>
+}
+
 export interface StartRuntimeOptions {
   readonly seed?: (store: Store) => void
   /** Reuse an existing state directory (for restart/recovery tests). */
@@ -144,6 +159,72 @@ export interface StartRuntimeOptions {
   readonly resolveModel?: (value: unknown) => Promise<unknown>
   /** Built-in global/parent tool names visible via `agent.ctx.tools.get(name, parent)` for `restrict` checks. */
   readonly parentTools?: readonly string[]
+  /** When true, real `git` (and `sh` prepare) commands run via `child_process.spawn` instead of returning canned empty output. */
+  readonly realGit?: boolean
+  /** Optional realistic `permissionPresets` + `sessionProjections` implementation for testing preset narrowing. */
+  readonly permissionPresets?: PermissionPresetsFixtureConfig
+}
+
+/** Real Node `child_process.spawn` adapter implementing DSH `SubprocessRuntime.spawn` for real-Git tests. */
+export function realSubprocessSpawn(spec: {
+  argv: readonly string[]
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  signal?: AbortSignal
+  stdio: { stdin: unknown; stdout: unknown; stderr: unknown }
+}) {
+  const [cmd, ...args] = spec.argv
+  const mergedEnv: NodeJS.ProcessEnv = { ...process.env }
+  if (spec.env) {
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (v === undefined) delete mergedEnv[k]
+      else mergedEnv[k] = v
+    }
+  }
+  const child = nodeSpawn(cmd!, args, {
+    cwd: spec.cwd,
+    env: mergedEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const stdoutChunks: Buffer[] = []
+  const stderrChunks: Buffer[] = []
+  const pipeStdout = spec.stdio.stdout === 'pipe'
+  if (!pipeStdout) {
+    child.stdout?.on('data', (chunk: Buffer) => { stdoutChunks.push(chunk) })
+  }
+  child.stderr?.on('data', (chunk: Buffer) => { stderrChunks.push(chunk) })
+  const onAbort = () => { child.kill('SIGTERM') }
+  if (spec.signal) {
+    if (spec.signal.aborted) onAbort()
+    else spec.signal.addEventListener('abort', onAbort, { once: true })
+  }
+  const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.on('error', err => { spec.signal?.removeEventListener('abort', onAbort); reject(err) })
+    child.on('close', (exitCode, signal) => {
+      spec.signal?.removeEventListener('abort', onAbort)
+      resolve({ exitCode, signal })
+    })
+  })
+  const makeReader = (chunks: Buffer[]) => ({
+    readFrom: (offset: number) => {
+      const full = Buffer.concat(chunks)
+      const text = full.subarray(offset).toString('utf8')
+      return { text, nextOffset: full.length, lossy: false }
+    },
+  })
+  return {
+    stdin: undefined,
+    stdout: pipeStdout ? (child.stdout ?? Readable.from([])) : undefined,
+    stderr: spec.stdio.stderr === 'pipe' ? (child.stderr ?? Readable.from([])) : undefined,
+    control: undefined,
+    collected: {
+      ...(pipeStdout ? {} : { stdout: makeReader(stdoutChunks) }),
+      ...(spec.stdio.stderr === 'pipe' ? {} : { stderr: makeReader(stderrChunks) }),
+    },
+    done,
+    terminate: () => { child.kill('SIGTERM') },
+    waitForExit: async (): Promise<boolean> => { await done.catch(() => {}); return true },
+  }
 }
 
 /** @param seedOrOptions - writes to the database before the Runtime opens it, or passes full host fixture options. */
@@ -168,15 +249,27 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
   }
   /** A prepare command (`sh -c`) waits for this while it is set. */
   const hooks: { prepare?: Promise<void> } = {}
-  const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+  const subprocess = { spawn: vi.fn((spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; stdio: { stdin: unknown; stdout: unknown; stderr: unknown } }) => {
     const argv = [...spec.argv]
     while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
+    const key = argv.join(' ')
+    if (options.realGit && !(key in answers) && (argv[0] === 'git' || (argv[0] === 'sh' && !hooks.prepare))) {
+      return realSubprocessSpawn(spec)
+    }
     const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
     const exited = { exitCode: 0, signal: null }
     const done = argv[0] === 'sh' && hooks.prepare ? hooks.prepare.then(() => exited) : Promise.resolve(exited)
-    return { done, collected: { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') } }
+    const stdoutText = answers[key] ?? ''
+    return {
+      done,
+      stdout: spec.stdio?.stdout === 'pipe' ? Readable.from([Buffer.from(stdoutText, 'utf8')]) : undefined,
+      collected: { stdout: reader(stdoutText), stderr: reader('') },
+      terminate: () => {},
+      waitForExit: async (): Promise<boolean> => true,
+    }
   }) }
   const agents = new Map<string, FakeAgent>()
+  const sessionCwds = new Map<string, string>()
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
@@ -189,8 +282,9 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const controller = {
-    create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+    create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId?: string }) => {
       if (agents.has(sessionId)) return
+      if (workspaceId) sessionCwds.set(sessionId, workspaceId)
       const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       const sessionGuards: ((exec: { name: string; arguments: unknown }) => string | undefined)[] = []
@@ -256,6 +350,7 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
       })
       const session = {
         id: sessionId,
+        header: { id: sessionId, ...(workspaceId ? { cwd: workspaceId } : {}), version: 4, createdAt: Date.now() },
         snapshotEvents: () => [...events],
         requestHeader: () => undefined,
         append: vi.fn((type: string, data: unknown) => { events.push({ type, data }); return { type, data } }),
@@ -287,11 +382,34 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
-  const permissionPresets = { set: vi.fn<(...args: unknown[]) => void>() }
+  const presetState = new Map<string, string>()
+  const permissionPresets = options.permissionPresets
+    ? {
+      current: vi.fn((session: { id: string }) => presetState.get(session.id) ?? options.permissionPresets!.defaultPreset),
+      resolve: vi.fn((name: string) => {
+        const spec = options.permissionPresets!.presets[name]
+        if (!spec) throw new Error(`Unknown preset ${name}`)
+        return spec
+      }),
+      set: vi.fn((session: { id: string }, name: string) => {
+        if (!options.permissionPresets!.presets[name]) throw new Error(`Unknown preset ${name}`)
+        presetState.set(session.id, name)
+      }),
+    }
+    : { set: vi.fn<(...args: unknown[]) => void>() }
+  const sessionProjections = options.permissionPresets?.customSandbox
+    ? {
+      stateOf: (session: { id: string }, key: string) => {
+        if (key !== 'permissions') return undefined
+        const sandbox = options.permissionPresets!.customSandbox!.get(session.id)
+        return sandbox ? { sandbox } : undefined
+      },
+    }
+    : undefined
   const resolveCallConfig = vi.fn<(value: unknown) => Promise<unknown>>(options.resolveModel ?? (async (value: unknown) => value))
-  const services = { agents, llm: { resolveCallConfig }, sessionController: controller,
+  const services: Record<string, unknown> = { agents, llm: { resolveCallConfig }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service }
+    jobs: jobs.service, subagents: subagents.service, ...(sessionProjections ? { sessionProjections } : {}) }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
@@ -376,7 +494,7 @@ export async function startRuntime(seedOrOptions?: ((store: Store) => void) | St
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, guards, restrictions, sections, sessionEvents, permissionPresets, resolveCallConfig,
+  return { runtime, ctx, directory, agents, sessionCwds, tools, guards, restrictions, sections, sessionEvents, permissionPresets, presetState, resolveCallConfig,
     deliveries, relays, candidates, runTool, checkGuard, idleAgent, route, acceptedTicket, api, controller, persistence, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim }
 }

@@ -60,6 +60,14 @@ The configured concurrency limit applies to these slots, with one extra slot for
 
 Other Inputs, such as CI results, wait for a normal slot. A launch waits in `working / queued` until a slot is free. Launches run concurrently, so a slow prepare command delays only its own Ticket.
 
+### Workflow execution
+
+A Ticket whose Source is matched by an entry in `<stateDir>/workflows.json` runs under the workflow executor rather than the single-session worker. Its step Sessions are named `wf-<hash>` and run one turn per step round; model steps reserve slots individually through the same `launch` queue and concurrency limit as ordinary Tickets so a single parallel workflow never pre-reserves an entire batch or starves other Tickets. Human `input` and `review` steps hold no worker slot.
+
+When a workflow plan uses parallel fan-out or editable `allowed_paths`, each writable model step works in its own detached Git worktree under `<stateDir>/workflow-lanes/<batch-id>/r-<round>` created from the Ticket checkout's clean baseline commit, while read-only steps continue reading the Ticket checkout. After each writable turn submits `report_step` and goes idle, the executor audits its tree via a private temporary `GIT_INDEX_FILE` against `allowed_paths`, then trial-integrates the batch's audited commits in step declaration order inside an isolated worktree and publishes the resulting commit to the Ticket checkout once. Path violations, merge conflicts, or external workspace drift block the Ticket without partially updating the Ticket checkout.
+
+On restart, workflow runs reconcile against their persisted batch checkpoints and actual Git `HEAD`: unsubmitted turns that were interrupted fail for explicit operator inspection instead of blind retry, already-audited turns are verified rather than re-run, publication checkpoints complete or record already-published commits without duplicate merges, and closed batch worktrees and private refs are cleaned up safely.
+
 ### Execution variables
 
 The prepare command and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.

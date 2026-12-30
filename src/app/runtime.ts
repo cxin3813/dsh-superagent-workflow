@@ -124,10 +124,11 @@ export class Runtime extends Service implements SourceHost {
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime,
+        lifetime: this.lifetime, stateDir: machine.stateDir,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-        workflowTools: (_agent, _ticket, binding) => workflowStepTools({ resources, workflow: runtime.workflow }, binding) })
+        workflowTools: (_agent, _ticket, binding) => workflowStepTools({ resources, workflow: runtime.workflow }, binding),
+        rejectWorkflowWrite: (binding, path) => { runtime.workflow?.rejectWrite(binding, path) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -137,6 +138,8 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
         workflowRunning: () => runtime.workflow?.runningIds() ?? [],
+        workflowSlots: () => runtime.workflow?.slotIds() ?? [],
+        workflowLaunch: (payload, effectKey) => runtime.workflow.launch(payload, effectKey),
         isWorkflow })
       this.workflow = new WorkflowExecutor({
         context: ctx,
@@ -146,6 +149,8 @@ export class Runtime extends Service implements SourceHost {
         sessions,
         slots: this.executor.slots,
         lifetime: this.lifetime,
+        stateDir: machine.stateDir,
+        gitIdentity: () => ({ login: setup.deployment.github.login, noreply: setup.deployment.github.noreply }),
         paused: () => this.paused(),
         closing: () => this.closing(),
         prepareDirectory: (ticket, signal) => this.executor.prepareDirectory(ticket, signal),
@@ -267,10 +272,13 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...this.store.workflows.allSessions()]
-      const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
-      for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
+      const coreIds = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const wfIds = this.store.workflows.allSessions()
+      const coreAgents = coreIds.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
+      const wfAgents = wfIds.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
+      for (const agent of [...coreAgents, ...wfAgents]) agent.cancel({ kind: 'user' }, { keepInbox: true })
+      // Stop workflow sessions with bounded waits in parallel with effects drain so a hung wf-* agent never blocks shutdown.
+      await Promise.allSettled([passes, this.effects.drain(), ...coreAgents.map(agent => agent.whenIdle()), this.workflow.shutdown()])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await Promise.allSettled([this.executor.shutdown(), this.workflow.shutdown()])
       this.workflow.dispose()

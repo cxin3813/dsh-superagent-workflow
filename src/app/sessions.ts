@@ -4,11 +4,19 @@ import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { dirname } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
-import { isWorkflowSessionId, type StepBinding } from '../executor/workflow/contracts.ts'
+import {
+  batchUsesGit,
+  isLivePhase,
+  isWorkflowSessionId,
+  isWritableModelTurn,
+  type StepBinding,
+} from '../executor/workflow/contracts.ts'
+import { laneDirectory, resolveGuardedWritePath } from '../executor/workflow/git-lanes.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -32,6 +40,8 @@ export interface SessionsHost {
   readonly health: HealthEntry
   readonly masterId: string
   readonly lifetime: AbortSignal
+  /** Optional state directory used to derive active workflow lane directories during `agent/created` decoration. */
+  readonly stateDir?: string
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -39,6 +49,8 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Narrow business tools (`orchestrator_read` and `report_step`) registered on workflow step sessions. */
   workflowTools?: (agent: Agent, ticket: Ticket, binding: StepBinding) => Tool[]
+  /** Callback notified when a managed workflow step attempts a write outside its allowed workspace/paths. */
+  rejectWorkflowWrite?: (binding: StepBinding, path: string) => void
 }
 
 /** Optional per-step options passed to `Sessions.ensure` for workflow step sessions. */
@@ -69,6 +81,12 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+function canonicalDir(path: string): string {
+  try { return realpathSync(resolve(path)) } catch { return resolve(path) }
+}
+
+const WRITE_PATH_ARGS = z.object({ file_path: z.string().min(1) })
+
 /** Built-in DSH tools permitted for read-only workflow steps. */
 const WORKFLOW_READ_TOOLS = ['read', 'read_image', 'glob', 'grep'] as const
 /** Built-in DSH tools permitted for editable workflow steps (Phase 2 restricts edits to file tools only). */
@@ -181,13 +199,29 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const stepBinding = step?.binding ?? (isWorkflowSessionId(id) ? this.workflowBindingOf(id) : undefined)
+    if (isWorkflowSessionId(id)) {
+      if (!stepBinding) {
+        throw new Error(`Unknown workflow session "${id}" cannot be initialized`)
+      }
+      if (result.agent.session.header?.cwd && cwd && canonicalDir(result.agent.session.header.cwd) !== canonicalDir(cwd)) {
+        throw new Error(`Workflow step session "${id}" cwd mismatch: expected "${cwd}", got "${result.agent.session.header.cwd}"`)
+      }
+      await initializeRoleModel(ctx, result.agent, stepBinding.identity.route, {
+        ...(step?.resolvedModel ? { resolved: step.resolvedModel } : {}),
+        enforceIdentity: true,
+      })
+      await this.decorate(result.agent)
+      this.narrowWorkflowPermissions(result.agent, stepBinding)
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+      return result.agent
+    }
     if (stepBinding) {
       await initializeRoleModel(ctx, result.agent, stepBinding.identity.route, {
         ...(step?.resolvedModel ? { resolved: step.resolvedModel } : {}),
         enforceIdentity: true,
       })
       await this.decorate(result.agent)
-      // Workflow steps keep stricter host permissions instead of setting danger-full-access.
+      this.narrowWorkflowPermissions(result.agent, stepBinding)
       await ctx.sessionController.rename({ sessionId: id as SessionId, title })
       return result.agent
     }
@@ -331,7 +365,102 @@ export class Sessions {
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
     }
   }
-  /** Decorate a `wf-*` step session with step-scoped prompt, narrow tools, and live phase/whitelist tool guards. */
+  /**
+   * Read the effective sandbox mode for `session` from `permissionPresets` (and `sessionProjections` when `custom`).
+   * Returns `'unmanaged'` when the host does not expose `permissionPresets.current` or `sessionProjections` (minimal unit-test stubs),
+   * or `'unknown'` when the host exposes presets/projections but the effective sandbox cannot be confirmed safe.
+   */
+  private readWorkflowSandbox(session: Agent['session']): 'read-only' | 'workspace-write' | 'danger-full-access' | 'unknown' | 'unmanaged' {
+    const presets = this.ctx.get('permissionPresets') as {
+      current?: (s: Agent['session']) => string
+      resolve?: (name: string) => { sandbox: string }
+    } | undefined
+    const projections = this.ctx.get('sessionProjections') as {
+      stateOf?: (s: Agent['session'], key: string) => unknown
+    } | undefined
+    const readProjection = (): 'read-only' | 'workspace-write' | 'danger-full-access' | undefined => {
+      try {
+        const state = projections?.stateOf?.(session, 'permissions') as { sandbox?: unknown } | undefined
+        if (state?.sandbox === 'read-only' || state?.sandbox === 'workspace-write' || state?.sandbox === 'danger-full-access') {
+          return state.sandbox
+        }
+      } catch { /* fall through */ }
+      return undefined
+    }
+    if (typeof presets?.current === 'function') {
+      let currentName: string
+      try { currentName = presets.current(session) } catch { return 'unknown' }
+      if (currentName === 'custom') return readProjection() ?? 'unknown'
+      if (typeof presets.resolve === 'function') {
+        try {
+          const spec = presets.resolve(currentName)
+          if (spec.sandbox === 'read-only' || spec.sandbox === 'workspace-write' || spec.sandbox === 'danger-full-access') {
+            return spec.sandbox
+          }
+          return 'unknown'
+        } catch {
+          return 'unknown'
+        }
+      }
+      if (currentName === 'read-only' || currentName === 'workspace-write' || currentName === 'danger-full-access') {
+        return currentName
+      }
+      return 'unknown'
+    }
+    const projected = readProjection()
+    return projected ?? 'unmanaged'
+  }
+  /**
+   * Narrow overly permissive host sandbox presets (`danger-full-access`) to `workspace-write` for `accept-edits` workflow steps.
+   * Never elevates `read-only` or `workspace-write`. Returns whether writes are confirmed safe under the effective sandbox.
+   */
+  private narrowWorkflowPermissions(agent: Agent, stepBinding: StepBinding): boolean {
+    if (stepBinding.permission !== 'accept-edits') return true
+    const currentSandbox = this.readWorkflowSandbox(agent.session)
+    if (currentSandbox === 'unmanaged' || currentSandbox === 'workspace-write' || currentSandbox === 'read-only') {
+      return true
+    }
+    if (currentSandbox === 'unknown') return false
+    // Actual sandbox is `danger-full-access`: validate `workspace-write` definition, set it, and re-verify.
+    const presets = this.ctx.get('permissionPresets') as {
+      resolve?: (name: string) => { sandbox: string }
+      set?: (s: Agent['session'], name: string) => void
+    } | undefined
+    if (typeof presets?.set !== 'function') return false
+    if (typeof presets.resolve === 'function') {
+      try {
+        const spec = presets.resolve('workspace-write')
+        if (spec.sandbox !== 'workspace-write' && spec.sandbox !== 'read-only') return false
+      } catch {
+        return false
+      }
+    }
+    try {
+      presets.set(agent.session, 'workspace-write')
+    } catch {
+      return false
+    }
+    const after = this.readWorkflowSandbox(agent.session)
+    return after === 'workspace-write' || after === 'read-only'
+  }
+  /** Resolve the expected working directory for a workflow step session (lane dir for managed writes, ticket dir otherwise). */
+  private workflowStepCwd(
+    stepBinding: StepBinding,
+    run: NonNullable<ReturnType<NonNullable<Store['workflows']>['get']>>,
+    ticket: Ticket,
+    agent: Agent,
+  ): { managedWritable: boolean; cwd: string; mismatch: boolean } {
+    const managedWritable = batchUsesGit(run.plan, run.state.batch) && isWritableModelTurn(run.plan, stepBinding.step)
+    if (!managedWritable) {
+      return { managedWritable: false, cwd: ticket.execution?.directory ?? agent.session.header?.cwd ?? '', mismatch: false }
+    }
+    const activeBatchId = this.host.store.workflows?.activeBatchId(stepBinding.assignmentId)
+    const derived = this.host.stateDir && activeBatchId ? laneDirectory(this.host.stateDir, activeBatchId, stepBinding.round) : undefined
+    const headerCwd = agent.session.header?.cwd
+    const mismatch = !!(derived && headerCwd && canonicalDir(derived) !== canonicalDir(headerCwd))
+    return { managedWritable: true, cwd: derived ?? headerCwd ?? '', mismatch }
+  }
+  /** Decorate a `wf-*` step session with step-scoped prompt, narrowed sandbox permissions, narrow tools, and live turn/path tool guards. */
   private decorateWorkflow(agent: Agent): void {
     const host = this.host
     const stepBinding = this.workflowBindingOf(agent.id)
@@ -353,11 +482,13 @@ export class Sessions {
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
+    this.narrowWorkflowPermissions(agent, stepBinding)
 
     const { step } = node
     const allowedBuiltin: readonly string[] = stepBinding.permission === 'accept-edits' ? WORKFLOW_EDIT_TOOLS : WORKFLOW_READ_TOOLS
     const allowedSet = new Set<string>([...allowedBuiltin, 'report_step', 'orchestrator_read'])
     const branchLabels = 'branches' in step ? step.branches.map(branch => branch.label) : undefined
+    const allowedPaths = step.options?.allowed_paths
 
     binding.disposers.push(agent.ctx.systemPrompt.section({
       name: 'dsh-superagent-policy',
@@ -366,8 +497,29 @@ export class Sessions {
       text: context => {
         const version = this.promptFor(agent, context.signal !== undefined)
         const current = host.store.tickets.get(stepBinding.ticketId)
-        const base = composeWorkflowBasePrompt(version.config, current ? host.environment(current) : undefined)
+        const latestRun = (() => {
+          try { return host.store.workflows?.get(stepBinding.assignmentId) ?? run } catch { return run }
+        })()
+        const cwdInfo = current ? this.workflowStepCwd(stepBinding, latestRun, current, agent) : undefined
+        const rawVars = current ? host.environment(current) : undefined
+        const vars = rawVars && cwdInfo?.cwd
+          ? rawVars.map(v => v.key === 'DSH_SUPERAGENT_DIR' ? { ...v, value: cwdInfo.cwd } : v)
+          : rawVars
+        const base = composeWorkflowBasePrompt(version.config, vars)
         const mandate = current ? mandateInstructions(current.mandate) : ''
+        const permLines = [
+          step.options?.permission === 'ask'
+            ? '## Permissions\nInteractive approval is unavailable in this runtime, so this step runs read-only (read, read_image, glob, grep).'
+            : stepBinding.permission === 'read-only'
+              ? '## Permissions\nThis step is read-only (read, read_image, glob, grep).'
+              : '## Permissions\nThis step allows file reads and edits (read, read_image, glob, grep, write, edit); shell commands, jobs, skills, and subagents are disabled.',
+        ]
+        if (cwdInfo?.managedWritable && cwdInfo.cwd) {
+          permLines.push(`Isolated lane workspace: ${cwdInfo.cwd} (only edit files inside this lane; do not modify the main ticket checkout or sibling lanes).`)
+        }
+        if (allowedPaths?.length) {
+          permLines.push(`Allowed write paths (strictly audited): ${allowedPaths.join(', ')}.`)
+        }
         const sections: string[] = [
           `[dsh-superagent prompt revision ${version.revision}]`,
           base,
@@ -376,11 +528,7 @@ export class Sessions {
           ...(step.options?.role ? [`## Role\n${step.options.role}`] : []),
           ...(step.prefix ? [step.prefix] : []),
           `## Step Instructions\n${step.prompt}`,
-          step.options?.permission === 'ask'
-            ? '## Permissions\nInteractive approval is unavailable in this runtime, so this step runs read-only (read, read_image, glob, grep).'
-            : stepBinding.permission === 'read-only'
-              ? '## Permissions\nThis step is read-only (read, read_image, glob, grep).'
-              : '## Permissions\nThis step allows file reads and edits (read, read_image, glob, grep, write, edit); shell commands, jobs, skills, and subagents are disabled.',
+          permLines.join('\n'),
           [
             '## Reporting',
             'When you finish this step, you MUST call `report_step`. Plain natural-language output does not submit a step.',
@@ -412,22 +560,63 @@ export class Sessions {
         // Allow report_step through to WorkflowExecutor.report so stale/duplicate calls return structured { accepted: false, reason }.
         if (exec.name === 'report_step') return undefined
         const current = host.store.tickets.get(stepBinding.ticketId)
-        if (!current || !liveTicket(current)) {
-          return 'Ticket ended; workflow step tools are closed'
+        const latest = current && latestAssignment(current)
+        if (!current || !liveTicket(current) || latest?.id !== stepBinding.assignmentId || latest.state === 'ended') {
+          return 'Ticket ended or assignment superseded; workflow step tools are closed'
         }
         let latestRun: ReturnType<NonNullable<Store['workflows']>['get']>
         try { latestRun = host.store.workflows?.get(stepBinding.assignmentId) }
         catch { return 'Workflow run state is unavailable' }
-        if (!latestRun || latestRun.phase !== 'executing') {
+        if (!latestRun || !isLivePhase(latestRun.phase)) {
           return `Workflow step "${stepBinding.step}" is no longer executing (phase: ${latestRun?.phase ?? 'missing'})`
         }
-        const active = latestRun.state.batch[0]
-        if (!active || active.step !== stepBinding.step || active.round !== stepBinding.round) {
-          return `Workflow step "${stepBinding.step}" round ${stepBinding.round} is no longer the active turn`
+        const activeTurn = latestRun.state.batch.find(t => t.step === stepBinding.step && t.round === stepBinding.round)
+        if (!activeTurn) {
+          return `Workflow step "${stepBinding.step}" round ${stepBinding.round} is no longer an active turn`
+        }
+        let activeBatch: ReturnType<NonNullable<Store['workflows']>['activeBatch']>
+        try { activeBatch = host.store.workflows?.activeBatch(stepBinding.assignmentId) }
+        catch { return 'Workflow batch state is unavailable' }
+        if (activeBatch) {
+          if (activeBatch.checkpoint.dropRound !== null) {
+            return `Workflow batch was dropped; step "${stepBinding.step}" round ${stepBinding.round} tools are closed`
+          }
+          const tc = activeBatch.checkpoint.turns.find(t => t.step === stepBinding.step && t.round === stepBinding.round)
+          if (!tc || tc.phase !== 'executing') {
+            return `Workflow step "${stepBinding.step}" round ${stepBinding.round} is no longer executing (turn phase: ${tc?.phase ?? 'missing'})`
+          }
+        } else if (latestRun.phase !== 'executing') {
+          return `Workflow step "${stepBinding.step}" is no longer executing (phase: ${latestRun.phase})`
         }
         const attempt = host.store.workflows?.attempt(stepBinding.assignmentId, stepBinding.round)
-        if (attempt?.output !== null) {
+        if (!attempt?.binding || attempt.binding.sessionId !== stepBinding.sessionId) {
+          return `Workflow session "${stepBinding.sessionId}" does not own step "${stepBinding.step}" round ${stepBinding.round}`
+        }
+        if (attempt.output !== null) {
           return `Workflow step "${stepBinding.step}" round ${stepBinding.round} has already been submitted`
+        }
+
+        if (exec.name === 'write' || exec.name === 'edit') {
+          if (!this.narrowWorkflowPermissions(agent, stepBinding)) {
+            return `Workflow step "${stepBinding.step}" cannot write: session sandbox permissions could not be confirmed narrow`
+          }
+          const cwdInfo = this.workflowStepCwd(stepBinding, latestRun, current, agent)
+          if (cwdInfo.managedWritable) {
+            if (cwdInfo.mismatch || !cwdInfo.cwd) {
+              return `Workflow step "${stepBinding.step}" workspace lane is missing or mismatched`
+            }
+            const parsedArgs = WRITE_PATH_ARGS.safeParse(exec.arguments)
+            if (!parsedArgs.success) {
+              return `Write tool "${exec.name}" requires a valid "file_path" string`
+            }
+            const checked = resolveGuardedWritePath(cwdInfo.cwd, parsedArgs.data.file_path, allowedPaths)
+            if (!checked.ok) {
+              if (checked.violationPath !== undefined) {
+                host.rejectWorkflowWrite?.(stepBinding, checked.violationPath)
+              }
+              return checked.reason
+            }
+          }
         }
         return undefined
       }),

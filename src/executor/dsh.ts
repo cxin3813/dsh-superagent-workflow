@@ -17,6 +17,7 @@ import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import { StepLaunch, type LaunchPayload } from './workflow/contracts.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
@@ -79,8 +80,12 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
-  /** Ticket IDs currently holding a worker slot in `WorkflowExecutor` (merged with DSH slots). */
+  /** Ticket IDs currently holding a worker slot in `WorkflowExecutor` (fallback when `workflowSlots` is omitted). */
   workflowRunning?(): string[]
+  /** Active workflow step session slot keys (one per executing/settling turn) merged into `WorkerSlots`. */
+  workflowSlots?(): string[]
+  /** Delegate a workflow step `launch` effect payload to `WorkflowExecutor`. */
+  workflowLaunch?(payload: StepLaunch, key: string): Promise<void>
   /** Whether `ticketId` is bound to a workflow and therefore skipped by DSH launch/delivery/resume handlers. */
   isWorkflow?(ticketId: string): boolean
 }
@@ -182,10 +187,11 @@ export class WorkerSlots {
   constructor(private readonly running: () => string[], private readonly max: () => number) {}
   /** Number of slots currently in use across running workers and starting reservations. */
   used(): number { return new Set([...this.running(), ...this.starting.keys()]).size }
-  /** How many launches may run concurrently: the slots not held by a running worker or a wake reservation. */
+  /** How many launches may run concurrently: the slots not held by a running worker or a wake reservation (excluding keys still holding a `launch` reservation counted by `Effects`). */
   launches(): number {
+    const active = this.running().filter(id => this.starting.get(id) !== 'launch')
     const wakes = [...this.starting].flatMap(([ticketId, by]) => by !== 'launch' ? [ticketId] : [])
-    return this.max() - new Set([...this.running(), ...wakes]).size
+    return this.max() - new Set([...active, ...wakes]).size
   }
   /**
    * Reserves a startup slot for `ticketId`; idempotent if `ticketId` already holds a starting slot.
@@ -232,11 +238,11 @@ export class DshExecutor implements Executor {
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(
-      () => [...new Set([...this.runningIds(), ...(host.workflowRunning?.() ?? [])])],
+      () => [...new Set([...this.runningIds(), ...(host.workflowSlots ? host.workflowSlots() : (host.workflowRunning?.() ?? []))])],
       () => host.store.settings().executor.maxWorkers,
     )
     // Each launch reserves a worker slot so launches run concurrently while slots are free.
-    host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => host.paused() ? 0 : this.slots.launches(),
+    host.effects.handle('launch', (payload, effectKey) => this.launchQueued(payload, effectKey), { limit: () => host.paused() ? 0 : this.slots.launches(),
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
@@ -276,8 +282,15 @@ export class DshExecutor implements Executor {
   }
   /** Enqueues a `delivery` effect to steer pending inputs into `ticket`'s running worker session. */
   deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
-  /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
-  private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
+  /** Launches a queued assignment or delegates a workflow step launch without ever falling back to a regular worker. */
+  private async launchQueued(payload: LaunchPayload, effectKey: string): Promise<void> {
+    if ('turn' in payload && payload.turn !== undefined) {
+      const parsed = StepLaunch.safeParse(payload)
+      if (!parsed.success) return
+      await this.host.workflowLaunch?.(parsed.data, effectKey)
+      return
+    }
+    const { ticketId, assignmentId } = payload
     if (this.host.isWorkflow?.(ticketId)) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
@@ -418,8 +431,8 @@ export class DshExecutor implements Executor {
       .filter(ticket => !this.host.isWorkflow?.(ticket.id) && this.running(ticket))
       .map(ticket => ticket.id)
   }
-  /** Number of open tickets holding a worker slot across both regular DSH workers and workflow runs. */
-  activeCount(): number { return new Set([...this.runningIds(), ...(this.host.workflowRunning?.() ?? [])]).size }
+  /** Number of active execution units holding a worker slot across regular DSH workers, workflow turns, and startup reservations. */
+  activeCount(): number { return this.slots.used() }
   /** Whether a ticket's worker holds a worker slot: its turn runs, or its shell jobs or subagents do after its turn ended. */
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false

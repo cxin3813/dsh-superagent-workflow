@@ -6,13 +6,14 @@ export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
+import type { LaunchPayload } from '../executor/workflow/contracts.ts'
 import type { Store } from './store.ts'
 
 export interface EffectPayloads {
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
   assessment: { triggerId: string }
-  /** Launch a pending Assignment; the key is the Assignment ID. */
-  launch: { ticketId: string; assignmentId: string }
+  /** Launch a pending Assignment or one workflow step turn; keyed by Assignment ID or workflow session ID. */
+  launch: LaunchPayload
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */

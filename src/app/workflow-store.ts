@@ -1,17 +1,23 @@
-/** SQLite persistence queries and row validation for workflow bindings, runs, and step attempts on the shared Store connection. */
+/** SQLite persistence queries and row validation for workflow bindings, runs, step attempts, and batch checkpoints on the shared Store connection. */
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  BatchCheckpoint,
+  BatchRecord,
   Binding,
   Decision,
   Phase,
   ReportArgs,
+  Resolution,
   WorkflowConflictError,
   WorkflowCorruptError,
   decode,
   deserializePlan,
   encode,
+  isLivePhase,
   serializePlan,
+  validateActiveBatch,
   type Attempt,
+  type BatchKey,
   type Plan,
   type Run,
   type StepBinding,
@@ -30,8 +36,8 @@ function parseJson(raw: unknown, label: string): unknown {
 }
 
 /**
- * Persists workflow bindings, runs, and per-round step attempts on the `Store`'s single `DatabaseSync` connection.
- * Validates persisted JSON snapshots, router state invariants, cross-table completed references, and optimistic revisions.
+ * Persists workflow bindings, runs, per-round step attempts, and parallel batch checkpoints on the `Store`'s single `DatabaseSync` connection.
+ * Validates persisted JSON snapshots, router state invariants, cross-table completed/batch references, and optimistic revisions.
  */
 export class SqliteWorkflowStore implements WorkflowStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -58,7 +64,7 @@ export class SqliteWorkflowStore implements WorkflowStore {
     return plan
   }
 
-  /** Load and validate a workflow `Run` by `assignmentId`, verifying `state.completed` against routed step rows. */
+  /** Load and validate a workflow `Run` by `assignmentId`, verifying `state.completed` and any active batch record. */
   get(assignmentId: string): Run | undefined {
     const row = this.db.prepare(`
       SELECT r.assignment_id, r.ticket_id, r.workflow_id, r.phase, r.revision, r.state, r.started_at, r.deadline, r.error, b.plan
@@ -80,7 +86,6 @@ export class SqliteWorkflowStore implements WorkflowStore {
       throw new WorkflowCorruptError(`workflow_runs(${assignmentId}) invalid phase "${String(row.phase)}"`, { cause: error })
     }
     const state = decode(parseJson(row.state, `workflow_runs(${assignmentId}).state`), plan.definition)
-    // Verify every completed entry references the matching routed attempt row for the same assignment and round.
     for (const [stepId, report] of state.completed) {
       const attempt = this.attempt(assignmentId, report.round)
       if (!attempt || attempt.step !== stepId || !attempt.routed) {
@@ -89,7 +94,7 @@ export class SqliteWorkflowStore implements WorkflowStore {
         )
       }
     }
-    return {
+    const run: Run = {
       ticketId,
       assignmentId: String(row.assignment_id),
       plan,
@@ -100,6 +105,18 @@ export class SqliteWorkflowStore implements WorkflowStore {
       deadline: row.deadline === null || row.deadline === undefined ? null : Number(row.deadline),
       error: row.error === null || row.error === undefined ? null : String(row.error),
     }
+    if (isLivePhase(phase)) {
+      const active = this.activeBatch(assignmentId)
+      if (active) {
+        const attemptMap = new Map<number, Attempt>()
+        for (const turn of active.checkpoint.turns) {
+          const att = this.attempt(assignmentId, turn.round)
+          if (att) attemptMap.set(turn.round, att)
+        }
+        validateActiveBatch(run, active, attemptMap)
+      }
+    }
+    return run
   }
 
   /** Insert a newly started workflow `Run`. */
@@ -207,6 +224,138 @@ export class SqliteWorkflowStore implements WorkflowStore {
     )
   }
 
+  /** Load the currently active `BatchRecord` for `assignmentId`, or `undefined` if none is active. */
+  activeBatch(assignmentId: string): BatchRecord | undefined {
+    const row = this.db.prepare(`
+      SELECT assignment_id, first_round, batch_id, checkpoint, resolution, cleanup_pending
+      FROM workflow_batches
+      WHERE assignment_id = ? AND resolution = 'active'
+    `).get(assignmentId)
+    return row ? this.decodeBatchRow(row) : undefined
+  }
+
+  /** Load one `BatchRecord` by `(assignmentId, firstRound)`. */
+  batch(assignmentId: string, firstRound: number): BatchRecord | undefined {
+    const row = this.db.prepare(`
+      SELECT assignment_id, first_round, batch_id, checkpoint, resolution, cleanup_pending
+      FROM workflow_batches
+      WHERE assignment_id = ? AND first_round = ?
+    `).get(assignmentId, firstRound)
+    return row ? this.decodeBatchRow(row) : undefined
+  }
+
+  /** Load all `BatchRecord` rows for `assignmentId`, ordered by `first_round` ascending. */
+  batches(assignmentId: string): BatchRecord[] {
+    return this.db.prepare(`
+      SELECT assignment_id, first_round, batch_id, checkpoint, resolution, cleanup_pending
+      FROM workflow_batches
+      WHERE assignment_id = ?
+      ORDER BY first_round ASC
+    `).all(assignmentId).map(row => this.decodeBatchRow(row))
+  }
+
+  /** Insert a new `BatchRecord` into `workflow_batches`. */
+  insertBatch(row: BatchRecord): void {
+    const checked = BatchRecord.parse(row)
+    this.db.prepare(`
+      INSERT INTO workflow_batches (assignment_id, first_round, batch_id, checkpoint, resolution, cleanup_pending)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      checked.assignmentId,
+      checked.firstRound,
+      checked.id,
+      JSON.stringify(checked.checkpoint),
+      checked.resolution,
+      checked.cleanupPending ? 1 : 0,
+    )
+  }
+
+  /** Update a `BatchRecord` with optimistic concurrency on `(assignmentId, firstRound, id, previous)` resolution. */
+  saveBatch(row: BatchRecord, previous: BatchRecord['resolution']): void {
+    const checked = BatchRecord.parse(row)
+    const result = this.db.prepare(`
+      UPDATE workflow_batches
+      SET checkpoint = ?, resolution = ?, cleanup_pending = ?
+      WHERE assignment_id = ? AND first_round = ? AND batch_id = ? AND resolution = ?
+    `).run(
+      JSON.stringify(checked.checkpoint),
+      checked.resolution,
+      checked.cleanupPending ? 1 : 0,
+      checked.assignmentId,
+      checked.firstRound,
+      checked.id,
+      previous,
+    )
+    if (Number(result.changes) !== 1) {
+      throw new WorkflowConflictError(
+        `Workflow batch ${checked.assignmentId}#${checked.firstRound} (${checked.id}) changed from resolution "${previous}"`,
+      )
+    }
+  }
+
+  /** Project keys of all batch rows with `cleanup_pending = 1` without parsing JSON checkpoints. */
+  pendingCleanup(): BatchKey[] {
+    return this.db.prepare(`
+      SELECT assignment_id, first_round, batch_id
+      FROM workflow_batches
+      WHERE cleanup_pending = 1
+      ORDER BY assignment_id ASC, first_round ASC
+    `).all().map(row => ({
+      assignmentId: String(row.assignment_id),
+      firstRound: Number(row.first_round),
+      id: String(row.batch_id),
+    }))
+  }
+
+  /** Mark a closed batch's resources as cleaned without touching `workflow_runs.revision`. */
+  cleaned(batchKey: BatchKey): void {
+    this.db.prepare(`
+      UPDATE workflow_batches
+      SET cleanup_pending = 0
+      WHERE assignment_id = ? AND first_round = ? AND batch_id = ? AND resolution != 'active'
+    `).run(batchKey.assignmentId, batchKey.firstRound, batchKey.id)
+  }
+
+  /** Return raw keys of every active batch row (for startup reconciliation before decoding checkpoints). */
+  activeBatchKeys(): BatchKey[] {
+    return this.db.prepare(`
+      SELECT assignment_id, first_round, batch_id
+      FROM workflow_batches
+      WHERE resolution = 'active'
+      ORDER BY assignment_id ASC, first_round ASC
+    `).all().map(row => ({
+      assignmentId: String(row.assignment_id),
+      firstRound: Number(row.first_round),
+      id: String(row.batch_id),
+    }))
+  }
+
+  /** Return whether any closed batch still has `cleanup_pending = 1`. */
+  hasPendingCleanup(): boolean {
+    return this.db.prepare("SELECT 1 FROM workflow_batches WHERE cleanup_pending = 1 AND resolution != 'active' LIMIT 1").get() !== undefined
+  }
+
+  /** Look up the `ticket_id` owning `assignmentId` directly from `workflow_runs` without decoding JSON. */
+  ticketIdOfAssignment(assignmentId: string): string | undefined {
+    const row = this.db.prepare('SELECT ticket_id FROM workflow_runs WHERE assignment_id = ?').get(assignmentId)
+    return row ? String(row.ticket_id) : undefined
+  }
+
+  /** Return the `batch_id` of the currently active batch for `assignmentId` without decoding its JSON checkpoint. */
+  activeBatchId(assignmentId: string): string | undefined {
+    const row = this.db.prepare("SELECT batch_id FROM workflow_batches WHERE assignment_id = ? AND resolution = 'active'").get(assignmentId)
+    return row ? String(row.batch_id) : undefined
+  }
+
+  /** Close any active batch row for `assignmentId` directly by key without decoding its JSON (used for corrupt/raw close). */
+  closeActiveBatchRaw(assignmentId: string, resolution: Exclude<BatchRecord['resolution'], 'active'>): void {
+    this.db.prepare(`
+      UPDATE workflow_batches
+      SET resolution = ?
+      WHERE assignment_id = ? AND resolution = 'active'
+    `).run(resolution, assignmentId)
+  }
+
   /** Reverse-lookup a validated `StepBinding` by its DSH `sessionId`. */
   session(id: string): StepBinding | undefined {
     const row = this.db.prepare(`
@@ -292,12 +441,44 @@ export class SqliteWorkflowStore implements WorkflowStore {
     return row ? String(row.session_id) : undefined
   }
 
-  /** Mark a corrupted run row terminal (`failed`) directly without decoding its broken state JSON. */
+  /** Mark a corrupted run row terminal (`failed`) and close any active batch directly without decoding broken JSON. */
   markCorrupt(assignmentId: string, error: string): void {
     this.db.prepare(`
       UPDATE workflow_runs SET phase = 'failed', revision = revision + 1, error = ?
       WHERE assignment_id = ? AND phase IN ('queued','executing','submitted','input','review')
     `).run(error.slice(0, 1000), assignmentId)
+    this.closeActiveBatchRaw(assignmentId, 'inspect')
+  }
+
+  private decodeBatchRow(row: Record<string, unknown>): BatchRecord {
+    const assignmentId = String(row.assignment_id)
+    const firstRound = Number(row.first_round)
+    const id = String(row.batch_id)
+    const label = `workflow_batches(${assignmentId}#${firstRound})`
+    let resolution: BatchRecord['resolution']
+    try {
+      resolution = Resolution.parse(row.resolution)
+    } catch (error) {
+      throw new WorkflowCorruptError(`${label} invalid resolution "${String(row.resolution)}"`, { cause: error })
+    }
+    let checkpoint: BatchRecord['checkpoint']
+    try {
+      checkpoint = BatchCheckpoint.parse(parseJson(row.checkpoint, `${label}.checkpoint`))
+    } catch (error) {
+      throw new WorkflowCorruptError(`${label} invalid checkpoint`, { cause: error })
+    }
+    try {
+      return BatchRecord.parse({
+        assignmentId,
+        firstRound,
+        id,
+        checkpoint,
+        resolution,
+        cleanupPending: Number(row.cleanup_pending) === 1,
+      })
+    } catch (error) {
+      throw new WorkflowCorruptError(`${label} invalid batch row`, { cause: error })
+    }
   }
 
   private decodeAttemptRow(row: Record<string, unknown>): Attempt {

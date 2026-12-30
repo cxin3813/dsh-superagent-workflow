@@ -202,7 +202,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -475,7 +475,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
@@ -538,25 +538,36 @@ it('delivers the candidate of an Eval in progress at the upgrade again, so its d
   store.close()
 })
 
-/** Seed a real schema 11 database (all schema 11 tables, no schema 12 workflow tables, version=11). */
+/** Seed a real schema 11 database (all schema 11 tables, no schema 12/13 workflow tables, version=11). */
 function schema11(path: string): void {
   const store = new Store(path)
   store.close()
   const db = new DatabaseSync(path)
-  db.exec('DROP TABLE workflow_steps; DROP TABLE workflow_runs; DROP TABLE workflow_bindings;')
+  db.exec('DROP TABLE workflow_batches; DROP TABLE workflow_steps; DROP TABLE workflow_runs; DROP TABLE workflow_bindings;')
   db.prepare("UPDATE kv SET value = '11' WHERE key = 'schema'").run()
   db.close()
 }
 
-it('creates schema 12 workflow tables and unique indexes on a fresh database and reopens idempotently', () => {
-  const path = join(directory, 'v12-fresh.sqlite')
+/** Seed a real schema 12 database (with workflow_bindings/runs/steps, no schema 13 workflow_batches, version=12). */
+function schema12(path: string): void {
   const store = new Store(path)
-  expect(store.get(KV.store.schema)).toBe(12)
+  store.close()
+  const db = new DatabaseSync(path)
+  db.exec('DROP TABLE workflow_batches;')
+  db.prepare("UPDATE kv SET value = '12' WHERE key = 'schema'").run()
+  db.close()
+}
+
+it('creates schema 13 workflow tables and unique indexes on a fresh database and reopens idempotently', () => {
+  const path = join(directory, 'v13-fresh.sqlite')
+  const store = new Store(path)
+  expect(store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
+  expect(store.get(KV.store.schema)).toBe(13)
   const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workflow_%' ORDER BY name").all().map(r => r.name)
-  expect(tables).toEqual(['workflow_bindings', 'workflow_runs', 'workflow_steps'])
+  expect(tables).toEqual(['workflow_batches', 'workflow_bindings', 'workflow_runs', 'workflow_steps'])
   expect(store.db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 })
 
-  // Verify foreign keys, workflow_live partial unique index, and session_id uniqueness (allowing multiple NULLs for input steps).
+  // Verify foreign keys, workflow_live partial unique index, workflow_batch_active unique index, and session_id uniqueness.
   const plan = JSON.stringify({ id: 'wf1', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
     definition: { format: 2, name: 'W', description: 'D', limits: { send_back: 3, parallel: 3 }, steps: [{ id: 's1', name: 'S1', prompt: 'P', mode: 'input', output: 'note', next: 'done' }] } })
   const state = JSON.stringify({ status: { kind: 'running' }, rounds: 1, batch: [{ step: 's1', round: 1 }], received: [], completed: [], backs: [] })
@@ -566,6 +577,12 @@ it('creates schema 12 workflow tables and unique indexes on a fresh database and
   // Second live run for the same ticket violates workflow_live partial unique index.
   expect(() => store.db.prepare('INSERT INTO workflow_runs (assignment_id, ticket_id, workflow_id, phase, revision, state, started_at) VALUES (?,?,?,?,?,?,?)')
     .run('a2', 't1', 'wf1', 'queued', 0, state, 2000)).toThrow(/UNIQUE/)
+  // Only one active batch per assignment is permitted by workflow_batch_active.
+  const cp = JSON.stringify({ version: 1, turns: [{ step: 's1', round: 1, phase: 'input', audit: null }], git: { kind: 'none' }, dropRound: null, delivery: null })
+  store.db.prepare('INSERT INTO workflow_batches VALUES (?,?,?,?,?,?)')
+    .run('a1', 1, '11111111-1111-4111-8111-111111111111', cp, 'active', 0)
+  expect(() => store.db.prepare('INSERT INTO workflow_batches VALUES (?,?,?,?,?,?)')
+    .run('a1', 2, '22222222-2222-4222-8222-222222222222', cp, 'active', 0)).toThrow(/UNIQUE/)
   // Multiple input step rows with NULL binding (and thus NULL session_id) are permitted, while duplicate session_id is rejected.
   store.db.prepare('INSERT INTO workflow_steps (assignment_id, round, step_id, binding, output, decision, review, routed, updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
     .run('a1', 1, 's1', null, null, null, 'none', 0, 1000)
@@ -579,14 +596,15 @@ it('creates schema 12 workflow tables and unique indexes on a fresh database and
     .run('a1', 4, 's1', binding, null, null, 'none', 0, 1003)).toThrow(/UNIQUE/)
   store.close()
 
-  // Reopening an already-v12 database is idempotent and preserves existing rows.
+  // Reopening an already-v13 database is idempotent and preserves existing rows.
   const reopened = new Store(path)
-  expect(reopened.get(KV.store.schema)).toBe(12)
+  expect(reopened.get(KV.store.schema)).toBe(13)
   expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM workflow_steps').get()).toEqual({ n: 3 })
+  expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM workflow_batches').get()).toEqual({ n: 1 })
   reopened.close()
 })
 
-it('migrates a real schema 11 database directly to schema 12 without re-running schema 10 conversions', () => {
+it('migrates a real schema 11 database directly to schema 13 without re-running schema 10 conversions', () => {
   const path = join(directory, 'v11-upgrade.sqlite')
   schema11(path)
   const db = new DatabaseSync(path)
@@ -602,36 +620,90 @@ it('migrates a real schema 11 database directly to schema 12 without re-running 
   db.close()
 
   const store = new Store(path)
-  expect(store.get(KV.store.schema)).toBe(12)
+  expect(store.get(KV.store.schema)).toBe(13)
   expect(store.tickets.get('t-old')).toEqual(v11Ticket)
   expect(store.get('legacy-migrated-at' as never)).toBe('sentinel-untouched')
   expect(store.get('prompt-revision' as never)).toBe(1)
   expect(store.db.prepare("SELECT key, value FROM effect WHERE kind = 'relay'").all()).toEqual([{ key: 'r1', value: '{"text":"hi"}' }])
   expect(store.workflows.plan('t-old')).toBeUndefined()
+  expect(store.workflows.pendingCleanup()).toEqual([])
   store.close()
 })
 
-it('rolls back atomically when schema 11→12 migration fails mid-DDL, leaving schema at 11 with no partial tables', () => {
+it('migrates a real schema 12 database with live/terminal runs, bindings, steps, and effects to schema 13 intact', () => {
+  const path = join(directory, 'v12-upgrade.sqlite')
+  schema12(path)
+  const db = new DatabaseSync(path)
+  const plan = JSON.stringify({ id: 'wf-v12', source: 'feishu', cap: 'read-only',
+    candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+    definition: { format: 2, name: 'V12', description: 'Legacy serial', limits: { send_back: 3, parallel: 3 },
+      steps: [{ id: 's1', name: 'S1', prompt: 'P', mode: 'auto', output: 'note', next: 'done' }] } })
+  const liveState = JSON.stringify({ status: { kind: 'running' }, rounds: 1, batch: [{ step: 's1', round: 1 }], received: [], completed: [], backs: [] })
+  const doneState = JSON.stringify({ status: { kind: 'done' }, rounds: 1, batch: [], received: [], completed: [{ step: 's1', round: 1 }], backs: [] })
+  const bLive = JSON.stringify({ ticketId: 't-live', assignmentId: 'a-live', step: 's1', round: 1, sessionId: 'wf-v12-live',
+    identity: { agent: 'dsh', route: { provider: 'p', model: 'm' } }, permission: 'read-only' })
+  const bDone = JSON.stringify({ ticketId: 't-done', assignmentId: 'a-done', step: 's1', round: 1, sessionId: 'wf-v12-done',
+    identity: { agent: 'dsh', route: { provider: 'p', model: 'm' } }, permission: 'read-only' })
+  db.prepare('INSERT INTO workflow_bindings VALUES (?,?,?)').run('t-live', 'wf-v12', plan)
+  db.prepare('INSERT INTO workflow_bindings VALUES (?,?,?)').run('t-done', 'wf-v12', plan)
+  db.prepare('INSERT INTO workflow_runs (assignment_id, ticket_id, workflow_id, phase, revision, state, started_at) VALUES (?,?,?,?,?,?,?)')
+    .run('a-live', 't-live', 'wf-v12', 'submitted', 2, liveState, 1000)
+  db.prepare('INSERT INTO workflow_runs (assignment_id, ticket_id, workflow_id, phase, revision, state, started_at) VALUES (?,?,?,?,?,?,?)')
+    .run('a-done', 't-done', 'wf-v12', 'done', 4, doneState, 900)
+  db.prepare('INSERT INTO workflow_steps (assignment_id, round, step_id, binding, output, decision, review, routed, updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('a-live', 1, 's1', bLive, JSON.stringify({ note: 'done live' }), null, 'none', 0, 1001)
+  db.prepare('INSERT INTO workflow_steps (assignment_id, round, step_id, binding, output, decision, review, routed, updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('a-done', 1, 's1', bDone, JSON.stringify({ note: 'done term' }), null, 'none', 1, 901)
+  db.prepare("INSERT INTO effect (kind, key, value, seq, due, since) VALUES ('workflow', 'a-live', '{\"ticketId\":\"t-live\",\"assignmentId\":\"a-live\"}', 5, 0, '2026-10-01T00:00:00.000Z')").run()
+  db.close()
+
+  const store = new Store(path)
+  expect(store.get(KV.store.schema)).toBe(13)
+  expect(store.workflows.get('a-live')).toMatchObject({ phase: 'submitted', revision: 2, ticketId: 't-live' })
+  expect(store.workflows.get('a-done')).toMatchObject({ phase: 'done', revision: 4, ticketId: 't-done' })
+  expect(store.workflows.session('wf-v12-live')).toMatchObject({ assignmentId: 'a-live', step: 's1', round: 1 })
+  expect(store.workflows.activeBatch('a-live')).toBeUndefined()
+  expect(store.db.prepare("SELECT key FROM effect WHERE kind = 'workflow'").all()).toEqual([{ key: 'a-live' }])
+  store.close()
+})
+
+it('rolls back atomically when schema 11→13 migration fails mid-DDL, leaving schema at 11 with no partial tables', () => {
   const path = join(directory, 'v11-rollback.sqlite')
   schema11(path)
   const db = new DatabaseSync(path)
-  // Pre-create a conflicting index named `workflow_steps` so creating `workflow_bindings` and `workflow_runs` succeeds,
-  // then `CREATE TABLE IF NOT EXISTS workflow_steps` fails (SQLite forbids a table sharing a name with an index).
   db.exec('CREATE INDEX workflow_steps ON kv(key)')
   db.close()
 
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 11: its migration to schema 12 failed: the workflow tables: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 11: its migration to schema 13 failed: the workflow tables: /)
   const check = new DatabaseSync(path)
   expect(check.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '11' })
-  expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workflow_bindings', 'workflow_runs')").all()).toEqual([])
+  expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workflow_bindings', 'workflow_runs', 'workflow_batches')").all()).toEqual([])
   check.close()
 })
 
-it('rejects schema 13 (newer than current schema 12)', () => {
-  const path = join(directory, 'v13.sqlite')
+it('rolls back atomically when schema 12→13 migration fails mid-DDL, leaving schema at 12 with original rows intact', () => {
+  const path = join(directory, 'v12-rollback.sqlite')
+  schema12(path)
+  const db = new DatabaseSync(path)
+  const plan = JSON.stringify({ id: 'wf1', source: 'feishu', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'p', model: 'm' }, hints: [] }],
+    definition: { format: 2, name: 'W', description: 'D', limits: { send_back: 3, parallel: 3 }, steps: [{ id: 's1', name: 'S1', prompt: 'P', mode: 'input', output: 'note', next: 'done' }] } })
+  db.prepare('INSERT INTO workflow_bindings VALUES (?,?,?)').run('t1', 'wf1', plan)
+  // Pre-create conflicting index named `workflow_batches` so migrateTo13 fails mid-DDL.
+  db.exec('CREATE INDEX workflow_batches ON kv(key)')
+  db.close()
+
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 12: its migration to schema 13 failed: the workflow batch journal: /)
+  const check = new DatabaseSync(path)
+  expect(check.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '12' })
+  expect(check.prepare('SELECT ticket_id, workflow_id FROM workflow_bindings').all()).toEqual([{ ticket_id: 't1', workflow_id: 'wf1' }])
+  check.close()
+})
+
+it('rejects schema 14 (newer than current schema 13)', () => {
+  const path = join(directory, 'v14.sqlite')
   new Store(path).close()
   const db = new DatabaseSync(path)
-  db.prepare("UPDATE kv SET value = '13' WHERE key = 'schema'").run()
+  db.prepare("UPDATE kv SET value = '14' WHERE key = 'schema'").run()
   db.close()
-  expect(() => new Store(path)).toThrow(/Unsupported orchestrator database version 13/)
+  expect(() => new Store(path)).toThrow(/Unsupported orchestrator database version 14/)
 })
