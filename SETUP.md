@@ -78,9 +78,18 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.
 
-## Optional: Serial Workflow Catalog (`workflows.json`)
+## Optional: Workflow Approval Library and First-Run Catalog Import
 
-To run newly accepted tickets from a specific Source through a Format 2 serial workflow (`auto` / `review` / `input` steps), place a trusted `<stateDir>/workflows.json` file before starting dsh-superagent. Missing files or unmatched sources keep the default DSH worker; invalid files fail startup with the offending entry and field.
+Newly accepted Tickets from a bound Source run through a Format 2 workflow (`auto` / `review` / `input` steps, serial or parallel) only when that workflow's current version has been approved in the management panel's **Workflows** tab. Only an unbound Source falls back to the default DSH worker.
+
+- **Managing workflows in the panel (**Workflows** tab):**
+  1. Create a workflow with a Format 2 YAML definition, permission cap (`read-only` or `accept-edits`), and ordered `dsh` model candidates.
+  2. Run **Validate** to inspect structure, step count, and computed YAML + execution-spec SHA-256 digests, then **Create** / **Save** (every content change creates a new `pending` version).
+  3. Review the frozen permission cap, candidates, and full double SHA-256 digests and click **Approve version**.
+  4. Bind the approved workflow to a configured Source instance (one workflow per Source). Saving a new version or revoking approval keeps the Source binding placeholder so new Tickets are explicitly rejected until re-approved rather than silently falling back to the ordinary worker; unbind the Source explicitly to return to the ordinary worker.
+- **First-run `<stateDir>/workflows.json` import (one-time only):**
+  - If `<stateDir>/workflows.json` exists on the first startup after upgrading to schema 14 (before any import record exists), dsh-superagent validates the entire file and imports all entries and Source bindings into SQLite once as **`pending` (`origin: catalog`)**. Approve each imported version in the **Workflows** tab before accepting new Tickets; invalid catalog files fail startup cleanly without partial writes so you can fix the file and restart.
+  - If `<stateDir>/workflows.json` is absent on first startup, dsh-superagent records initialization as `absent`; placing a `workflows.json` file later will **not** trigger an automatic import—create and manage workflows in the panel or `/orchestrator/api/workflows*` instead.
 
 ```json
 [
@@ -97,7 +106,8 @@ To run newly accepted tickets from a specific Source through a Format 2 serial w
 ```
 
 - **Inspecting and deciding via Management API (loopback + `x-orchestrator-request: 1`):**
-  - Read current workflow state, document output, and revision: `GET /orchestrator/api/tickets/<id>/workflow`
+  - Manage definitions, approvals and Source bindings: `GET/POST /orchestrator/api/workflows`, `POST /orchestrator/api/workflows/validate`, `GET/PUT/DELETE /orchestrator/api/workflows/<key>`, `POST /orchestrator/api/workflows/<key>/{approve,revoke}`, `PUT /orchestrator/api/workflows/<key>/source`
+  - Read current Ticket workflow state, parallel batch turns, document output, and revision: `GET /orchestrator/api/tickets/<id>/workflow`
   - Submit an `input` step: `POST /orchestrator/api/tickets/<id>/workflow` with `{"assignment_id":"...","step":"scope","round":1,"revision":1,"action":"input","value":"backend only"}`
   - Approve or send back a `review` step: `POST /orchestrator/api/tickets/<id>/workflow` with `{"assignment_id":"...","step":"inspect","round":2,"revision":4,"action":"approve"}` or `{"assignment_id":"...","step":"inspect","round":2,"revision":4,"action":"send_back","outcome":"Rework","comment":"Add cancellation test"}`
-- **Retries and restarts:** Existing tickets keep their original bound snapshot even if `workflows.json` changes. Process restarts resume `queued` steps, settle already-`submitted` steps once without re-running them, preserve `input`/`review` pauses, and mark interrupted `executing` steps `failed`. Explicit retries (`POST /orchestrator/api/tickets/<id>/retry`) start a new workflow run on the existing workspace and prompt steps to inspect prior changes first.
+- **Retries and restarts:** Existing Tickets stay pinned to the version and compiled plan snapshot captured at accept time (or the `legacy` snapshot proof pinned during schema 14 migration). Process restarts resume `queued` steps, settle already-`submitted` steps once without re-running them, preserve `input`/`review` pauses and unreported `blocked` runs, and mark interrupted `executing` steps `failed`. Explicit retries (`POST /orchestrator/api/tickets/<id>/retry`) preflight the Ticket's pinned approval before starting a new Assignment on the existing workspace.

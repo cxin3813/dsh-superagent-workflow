@@ -268,6 +268,8 @@ Each model request binds the Session to the current prompt revision. The revisio
   | A Source's read positions, and the meta it keeps on its Threads (`label`, `url`, `facts` and its own keys) | That Source, through `SourceContext` |
   | Settings and their history | Settings |
   | Prompt versions | Prompts |
+  | Workflow definitions, immutable versions, approval history and source bindings | WorkflowLibrary |
+  | Workflow Ticket bindings/proofs and per-Assignment runs, step attempts and batch checkpoints | Runtime (`prepareTicket`) for bindings and proofs; WorkflowExecutor for runs, step attempts and batches |
   | Effect rows | Effects |
   | Outbox receipts | The Outbox: the Engine's messages and Sources' `notify` go through its `send`, and its `reply` effects mark them |
   | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
@@ -324,8 +326,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, `store.workflows`, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
-| `src/app/workflow-store.ts` | `SqliteWorkflowStore`: SQLite queries, row validation, session reverse-lookup, batch journal persistence, and optimistic updates for workflow bindings, runs, step attempts, and batches on the shared Store connection |
-| `src/app/migration.ts` | The schema 10→11→12→13 migrations: converts schema 10 records once and creates the idempotent schema 12 workflow tables and schema 13 workflow batch journal |
+| `src/app/workflow-library.ts` | `WorkflowLibrary`: single writer for versioned Format 2 workflow definitions, YAML and execution-spec SHA-256 approvals/revocations, exclusive Source bindings, single-shot first-run `workflows.json` import, and Ticket start authorization |
+| `src/app/workflow-store.ts` | `SqliteWorkflowStore`: SQLite queries, row validation, Ticket snapshot proof verification, session reverse-lookup, batch journal persistence, and optimistic updates for workflow bindings, runs, step attempts, and batches on the shared Store connection |
+| `src/app/migration.ts` | The schema 10→11→12→13→14 migrations: converts schema 10 records once, creates idempotent schema 12/13 workflow tables and batch journal, and installs the schema 14 approval library tables while pinning pre-existing Ticket bindings with `legacy` snapshot proofs |
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
@@ -358,7 +361,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/dispatching.ts` | `DispatchingExecutor` and `WorkflowBranch`: synchronous `Executor` port routing between the default executor and an optional workflow branch |
-| `src/executor/workflow/contracts.ts` | Workflow catalog/snapshot schemas, Phase 3 capability checks, `ReportArgs`/`Decision`/`StepBinding`/`BatchRecord`/`StepLaunch` contracts, and parallel router wire-state codecs |
+| `src/executor/workflow/approval.ts` | Shared workflow integrity evidence (`sha256`), `WorkflowLibraryError`, `WorkflowLibraryCode`, and `LibraryProof` types shared by `WorkflowLibrary`, `SqliteWorkflowStore`, HTTP routes, and `WorkflowExecutor` |
+| `src/executor/workflow/contracts.ts` | Workflow catalog/snapshot schemas, shared execution/capability checks, `ReportArgs`/`Decision`/`StepBinding`/`BatchRecord`/`StepLaunch` contracts, and parallel router wire-state codecs |
 | `src/executor/workflow/git-lanes.ts` | Isolated Git worktree lane manager (`gitLanes`), `allowed_paths` segment-DP matcher, temporary-index auditing, deterministic trial integration, single-shot CAS publication, and ownership-verified cleanup |
 | `src/executor/workflow/executor.ts` | `WorkflowExecutor`: parallel workflow runtime owning `workflow_runs`/`workflow_steps`/`workflow_batches` writes, per-turn `WorkerSlots` admission, Git lane orchestration, `report_step`, human decisions, deadlines, and restart recovery |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
@@ -394,7 +398,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
-| `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
+| `src/client/thread.tsx`, `src/client/ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its workflow status, authorization, Inputs and Assignments |
+| `src/client/ticket-workflow.tsx` | The Ticket detail workflow section: run status, parallel batch step outputs, safe Markdown rendering, active human-turn gating for channel links, and optimistic-locked `input`/`review` forms |
+| `src/client/workflows.tsx` | The Workflows management page: library list, raw YAML and ordered model-candidate editor, pre-save validation, frozen double-hash approval/revocation modals, exclusive Source binding, read-only history, and 409 conflict handling |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History tabs render from them; a built-in part's editor shows a changed default and keeps or drops the override |
@@ -431,10 +437,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workflow-model.spec.ts` | Workflow `allowed_paths` lexical checks, route classification, DAG reachability, and `review_of` ancestor invariants |
 | `tests/workflow-router.spec.ts` | Deterministic workflow routing, parallel fan-out/join, bounded send-back, round budgets, abort, and immutability |
 | `tests/workflow-selector.spec.ts` | Independent reviewer selection (`review_of`) and `model_hint` preference ordering |
+| `tests/workflow-library.spec.ts` | Workflow library CRUD, validation limits (UTF-8 256 KiB, YAML 1.2, graph, capabilities, candidates), double-digest change detection, idempotent saves, and transaction rollback |
+| `tests/workflow-approval.spec.ts` | Runtime approval gates across accept rollback, HTTP/tool explicit retry preflight, catalog import/absent persistence, live revocation during queuing/model resolution/execution, tool guards, and ordinary Source fallback |
 | `tests/workflow-report.spec.ts` | Workflow state serialization, `report_step` validation, per-step model selection/isolation, and tool permission guards |
-| `tests/workflow-executor.spec.ts` | End-to-end serial `WorkflowExecutor` lifecycle on a simulated host: dispatch, input/auto/review/done, send-back/limits, HTTP decisions, concurrency, cancellation, and crash/restart recovery |
+| `tests/workflow-executor.spec.ts` | End-to-end serial `WorkflowExecutor` lifecycle on a simulated host: dispatch, input/auto/review/done, send-back/limits, HTTP decisions, concurrency, cancellation, passive wake/restart `blocked` handling, and crash/restart recovery |
 | `tests/workflow-git-lanes.spec.ts` | Real-Git unit and integration tests for `git-lanes.ts`: `allowed_paths` matching, temporary-index auditing, gitlink/symlink safety, sequential trial integration, conflict blocking, CAS publication, and ownership-verified cleanup |
-| `tests/workflow-parallel.spec.ts` | End-to-end parallel `WorkflowExecutor` + SQLite + real-Git integration tests: fan-out/join, shared `WorkerSlots` fairness, permission narrowing, sibling cancellation, publication crash windows, and orphan lane cleanup |
+| `tests/workflow-parallel.spec.ts` | End-to-end parallel `WorkflowExecutor` + SQLite + real-Git integration tests: fan-out/join, shared `WorkerSlots` fairness, permission narrowing, sibling cancellation, publication crash windows, revocation windows, and orphan lane cleanup |
+| `tests/workflow-e2e.spec.tsx` | Cross-layer end-to-end test bridging the real React `<App>` panel directly to a real `Runtime` (`registerHttp`, `WorkflowLibrary`, `WorkflowExecutor`, SQLite v14, and real Git worktree lanes) |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
@@ -452,7 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
-| `tests/migration.spec.ts` | The schema 10→11→12→13 migrations: every stored record in its current shape, workflow tables and batch journal, atomic rollback, and refusal of unsupported schemas |
+| `tests/migration.spec.ts` | The schema 10→11→12→13→14 migrations: every stored record in its current shape, workflow tables, batch journal, approval library tables, legacy proof pinning, atomic rollback, and refusal of unsupported schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
@@ -461,13 +470,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
-| `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
+| `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary, Workflows navigation and route memory |
+| `tests/panel-workflows.spec.tsx` | The Workflows library page: creation, validation error focus, verbatim YAML preservation, frozen double-hash approval, revocation, Source bind/unbind, deletion, historical versions, and 409 conflicts |
+| `tests/panel-ticket-workflow.spec.tsx` | The Ticket detail workflow section: first-packet loading, business vs unreachable 404, channel answer link gating, parallel `input`/`review` validation, 409 conflict preservation, round isolation, terminal read-only mode, and HTML escaping |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
-`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `workflow.ts`, reusable workflow drafts and approval payload helpers; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
 ## Persistence
 
@@ -483,7 +494,12 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `decision` | Decisions, by Thread | Engine |
 | `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
+| `workflow_library` | Versioned workflow library headers (`key`, `id`, shared optimistic `revision`, `head_version`, exclusive `source`, `origin`, `deleted_at`) with partial unique indexes on active `id` and non-null `source` | WorkflowLibrary |
+| `workflow_versions` | Append-only workflow definition snapshots (`(key, version)`, raw `yaml`, `cap`, `candidates`, `name`, `sha256`, `spec_sha256`, `created_at`) | WorkflowLibrary |
+| `workflow_approvals` | Immutable approval/revocation audit trail (`(key, version, revision)`, `action`, `sha256`, `spec_sha256`, `at`) | WorkflowLibrary |
 | `workflow_bindings` | Immutable compiled workflow plan snapshot bound to a Ticket (`ticket_id`, `workflow_id`, `plan`) at acceptance time | Runtime (`prepareTicket`) |
+| `workflow_ticket_proofs` | Per-Ticket authorization proof (`ticket_id`, `kind`=`library`/`legacy`, `plan_sha256`, and library `(key, version, sha256, spec_sha256)` with partial index `workflow_ticket_proofs_library`) | Runtime (`prepareTicket`) and schema 14 migration (`legacy`) |
+| `workflow_catalog_import` | Single-row first-startup catalog import decision (`imported` or `absent` and timestamp) preventing belated imports | WorkflowLibrary |
 | `workflow_runs` | Per-Assignment workflow execution state (`assignment_id`, `ticket_id`, `workflow_id`, `phase`, optimistic `revision`, router `state`, virtual `current_step`/`current_round`/`rounds`, `started_at`, `deadline`, `error`) with a partial unique live-run index per Ticket | WorkflowExecutor |
 | `workflow_steps` | Per-round step attempts (`assignment_id`, `round`, `step_id`, `binding`, virtual unique `session_id`, `output`, `decision`, `review`, `routed`, `updated_at`) | WorkflowExecutor |
 | `workflow_batches` | Per-batch execution checkpoint, Git publication state (`none`/`needs_base`/`open`/`prepared`/`publishing`), resolution (`active`/`applied`/`discarded`/`inspect`), and `cleanup_pending` flag with a partial unique active index per Assignment | WorkflowExecutor |
@@ -509,7 +525,7 @@ Read caches use bounded in-memory `TextCache` instances and are lost on restart.
 
 Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
 
-`SCHEMA_VERSION` only increases (currently 13). A database of a newer version refuses to start; `src/app/migration.ts` upgrades schema 10 through schema 11, 12, and 13 (or schema 11/12 directly to schema 13) in a single atomic transaction at startup, and refuses databases older than schema 10.
+`SCHEMA_VERSION` only increases (currently 14). A database of a newer version refuses to start; `src/app/migration.ts` upgrades schema 10 through schema 11, 12, 13, and 14 (or schema 11/12/13 directly to schema 14, pinning pre-existing bindings once with `legacy` snapshot proofs) in a single atomic transaction at startup, and refuses databases older than schema 10.
 
 ## Model-facing interfaces
 
@@ -621,7 +637,7 @@ Workers receive assignments and Inputs inline. The first message includes the ti
 
 ### Panel-only actions
 
-There is no tool for dismissing an unavailable Decision, rerunning setup, refreshing Source display names, or sending an Executor-owned human follow-up to Eval. The last action is deliberately refused by `orchestrator_trigger_requeue`. Other panel actions have equivalent tools.
+There is no tool for dismissing an unavailable Decision, rerunning setup, refreshing Source display names, sending an Executor-owned human follow-up to Eval, managing the workflow approval library (creating, editing, approving, revoking, binding or deleting definitions), or submitting human `input`/`review` decisions on a workflow Ticket. The follow-up requeue is deliberately refused by `orchestrator_trigger_requeue`, and workflow library/step approvals stay on the loopback management panel. Other panel actions have equivalent tools.
 
 Most built-in instructions live in `prompts/*.md`, with one sentence per line joined by `promptFile`. Source skills live in `skills/dsh-superagent-*/SKILL.md`. Tool descriptions and fixed notices such as restart recovery notes remain in code. Assessment instructions live only in `prompts/admission.md`.
 
@@ -632,6 +648,8 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 Every plugin configuration key except `stateDir` is volatile. The panel's Deployment settings and DeepSeek Harness's Plugin Manager edit them through DeepSeek Harness's configuration form; the host writes `cordis.patch.yml` and updates the values in place, and dsh-superagent reads each limit when it uses it, so a change applies without a restart.
 
 A settings save that changes a Source field setup reads, such as an account's CLI, and any save while setup waits, restarts dsh-superagent. DeepSeek Harness's settings service does not serve the entry during that restart, so after its own restart dsh-superagent asks it to read the entry again, and an open form becomes editable again.
+
+Workflow library saves, approvals, revocations, source bindings and deletions commit directly to SQLite and take effect immediately for subsequent Ticket accepts and live run checks without restarting dsh-superagent.
 
 ## Reviewing a change against real data
 

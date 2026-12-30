@@ -12,7 +12,7 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, **Workflows**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
@@ -20,7 +20,8 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
-| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
+| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show workflow steps, actions, authorization, waiting Inputs, Subscriptions and Assignments |
+| Workflows | Versioned workflow approval library: definitions, raw YAML and candidate editor, validation, SHA-256 version approval/revocation, exclusive Source bindings, and read-only history |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
 
 ### Reading individual records
@@ -30,6 +31,14 @@ A dropped message links to its Ticket, or to its Thread when it has no Ticket. T
 A human follow-up still owned by an Executor is marked **Delivered to Ticket**, without an Eval. The Thread also shows hand-back reasons and context-only Subscriptions. **Evaluate again** can send that follow-up to Eval, or retry a Trigger with no effective judgement: one filtered by its Source, an unavailable Eval, or a delivered message with neither a non-stop Decision nor an Executor acknowledgement.
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
+
+### Workflows and Ticket workflow decisions
+
+The **Workflows** tab separates **approving a definition version** (allowing that version to run) from **approving a Ticket step** (confirming one round's output):
+
+- **Definition editing and version approval:** The editor preserves raw YAML verbatim (without rewriting line endings), configures permission cap (`read-only` / `accept-edits`) and ordered model candidates, validates with inline field issues and first-error focus, and requires a confirmation dialog that freezes the exact `revision`, `version`, permission cap, candidates, and full YAML + spec SHA-256 digests before approval. Historical versions are read-only and may only be inspected, approved, or revoked for existing Tickets.
+- **Source binding and conflicts:** Only an approved head version with no unsaved edits can bind or switch to a Source; saving a new version or revoking approval keeps the Source binding placeholder and warns that new Tickets from that Source cannot be accepted until re-approved. Unbinding and logical deletion require explicit confirmation. Optimistic-lock 409 conflicts preserve local unsaved input, display the latest server content, and ask the operator to choose **Load latest** or **Continue editing** without automatic retries.
+- **Ticket workflow controls:** On Ticket details, no empty workflow section renders before the first workflow check resolves (a business 404 restores ordinary Ticket display, whereas an empty 404 or 500/409 error prompts a reload). While an open Ticket has any live `input` or `review` turn, channel answer links (Feishu/GitHub) stay hidden so decisions go through the panel, while the Thread link and real step Session links remain available; answer links restore once human turns clear. Parallel batch turns appear in declaration order with independent `input` choices/outcomes, minimal `approve` payloads, and `back`-only `send_back` forms with required comments. A 409 conflict reloads the latest run revision without auto-retrying, preserves unsaved drafts on sibling turns across revision bumps, and clears drafts when a step advances to a new round; terminal runs are strictly read-only.
 
 ## Settings groups
 

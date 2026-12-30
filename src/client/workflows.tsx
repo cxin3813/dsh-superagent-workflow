@@ -462,6 +462,12 @@ function WorkflowDetailPane({
 
   const handleConflict = async (failure: ApiError) => {
     const message = workflowErrorText(t, failure)
+    if (failure.details.code && failure.details.code !== 'revisionConflict'
+      && failure.details.code !== 'hashMismatch' && failure.details.code !== 'approvalConflict') {
+      setActionError(message)
+      await Promise.all([reloadDetail(), reloadList()])
+      return
+    }
     try {
       const latest = await call('GET workflows/:key', { key: workflowKey })
       setApplied(latest)

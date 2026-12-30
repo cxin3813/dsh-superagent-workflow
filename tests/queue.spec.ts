@@ -9,7 +9,8 @@ const notices = (host: Host) => host.agents.get(host.runtime.masterId)!.inject.m
 
 it('delivers the relays, subscription changes and notifications that a version before the effect queue kept, once the migration queued them', async () => {
   h = await startRuntime(store => {
-    // A schema 10 database, which the schema 11 migration brings up to date when the Runtime opens it.
+    // A schema 10 database, which the schema 11→14 migration brings up to date when the Runtime opens it.
+    store.db.exec('DROP TABLE workflow_ticket_proofs; DROP TABLE workflow_approvals; DROP TABLE workflow_versions; DROP TABLE workflow_library; DROP TABLE workflow_catalog_import;')
     store.set('schema', 10)
     store.set('relay-queue', [{ id: 'report:old', text: JSON.stringify({ kind: 'worker_report', ticket_id: 't1', state: 'ready' }) }])
     store.set('subscription-results', ['github:7'])

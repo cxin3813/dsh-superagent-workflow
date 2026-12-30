@@ -104,7 +104,7 @@ export interface PanelServer {
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
   requests: PanelRequest[]
   /** Delay a workflow response, or return a test-specific response without replacing shared fetch. */
-  respondToWorkflow?: (request: PanelRequest) => Promise<{ status: number; body: unknown } | undefined>
+  respondToWorkflow?: (request: PanelRequest) => Promise<{ status: number; body?: unknown } | undefined>
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
   queued: Set<string>
@@ -564,8 +564,11 @@ async function run<K extends keyof Api>(key: K, params: Record<string, string>, 
  * Requests held back by `server.searching` are not constructed until `searching` resolves, so they do not count as pending early.
  */
 class Reply extends Response {
-  constructor(value: unknown, status: number) { super(JSON.stringify(value), { status,
-    headers: { 'content-type': 'application/json' } }); server.pending++ }
+  constructor(value: unknown, status: number) {
+    super(value === undefined ? null : JSON.stringify(value), { status,
+      ...value === undefined ? {} : { headers: { 'content-type': 'application/json' } } })
+    server.pending++
+  }
   override async text() { server.pending--; return super.text() }
 }
 

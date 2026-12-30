@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Panel search, glossary, route persistence, and host-down fallback.
 import { act } from 'react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { expect, it } from 'vitest'
+import { validateWorkflow } from '../src/app/workflow-library.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { parseRoute, routeLabel } from '../src/client/route.ts'
 import { usePanel, mount, remount, settle, all, click, find, tab, type, text, field, translator } from './fixtures/panel.tsx'
@@ -93,54 +94,40 @@ it('shows the answer to the latest search only', async () => {
   expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
 })
 
-describeWorkflowNavigation()
+it('navigates Workflows in both languages, keeps workflow route labels distinct from Ticket, returns from detail, and restores after remount', async () => {
+  const key = '11111111-1111-4111-8111-111111111111'
+  const draft = {
+    yaml: 'format: 2\nname: Code Review Flow\ndescription: Review changes\nsteps:\n  - id: review\n    name: Review\n    mode: review\n    prompt: Review the patch\n    next: done\n',
+    cap: 'read-only' as const,
+    candidates: [{ agent: 'dsh' as const, route: { provider: 'worker-provider', model: 'worker-model' }, hints: [] }],
+  }
+  const checked = validateWorkflow(draft)
+  const versionInfo = {
+    version: 1, name: checked.name, sha256: checked.sha256, specSha256: checked.specSha256,
+    status: 'approved' as const, approvedAt: '2026-09-23T00:00:00Z', revokedAt: null,
+  }
+  const summary = { ...versionInfo, key, id: 'review-flow', revision: 2, source: 'feishu', origin: 'panel' as const }
+  server.workflowDetails[key] = { workflow: summary, selected: versionInfo, draft, versions: [versionInfo], issues: [] }
 
-function describeWorkflowNavigation() {
-  let restoreFetch: (() => void) | undefined
-  afterEach(() => { restoreFetch?.(); restoreFetch = undefined })
+  expect(routeLabel(translator(zh), { page: 'workflows', id: key })).toBe(zh['term.workflow'])
+  expect(routeLabel(translator(en), { page: 'workflows', id: key })).toBe(en['term.workflow'])
+  expect(parseRoute({ page: 'workflows', id: '  bad  ' })).toEqual({ page: 'workflows' })
+  expect(parseRoute({ page: 'workflows', id: 'not-a-uuid' })).toEqual({ page: 'workflows' })
+  expect(parseRoute({ page: 'workflows', id: key })).toEqual({ page: 'workflows', id: key })
 
-  it('navigates Workflows in both languages, keeps workflow route labels distinct from Ticket, returns from detail, and restores after remount', async () => {
-    const key = '11111111-1111-4111-8111-111111111111'
-    const sha = 'a'.repeat(64)
-    const specSha = 'b'.repeat(64)
-    const versionInfo = {
-      version: 1, name: 'Code Review Flow', sha256: sha, specSha256: specSha,
-      status: 'approved', approvedAt: '2026-09-23T00:00:00Z', revokedAt: null,
-    }
-    const summary = { ...versionInfo, key, id: 'review-flow', revision: 2, source: 'feishu', origin: 'panel' }
-    const detail = {
-      workflow: summary, selected: versionInfo,
-      draft: { yaml: 'format: 2\nname: Code Review Flow\n', cap: 'read-only', candidates: [{ agent: 'dsh', route: { provider: 'worker-provider', model: 'worker-model' }, hints: [] }] },
-      versions: [versionInfo], issues: [],
-    }
-    const originalFetch = globalThis.fetch
-    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
-      const address = new URL(url, 'http://127.0.0.1:3082')
-      const path = address.pathname.replace('/orchestrator/api/', '')
-      if (path === 'workflows') return Response.json({ items: [summary] })
-      if (path === `workflows/${key}`) return Response.json(detail)
-      return originalFetch(url, init)
-    }))
-    restoreFetch = () => { vi.stubGlobal('fetch', originalFetch) }
+  await mount(zh)
+  await click(tab(zh['tab.workflows']))
+  expect(tab(zh['tab.workflows']).getAttribute('aria-selected')).toBe('true')
+  await click('Code Review Flow')
+  expect(text()).toContain('review-flow')
+  expect(text()).toContain(checked.sha256)
+  expect(server.requests.some(req => req.method === 'GET' && req.path === `workflows/${key}`)).toBe(true)
 
-    expect(routeLabel(translator(zh), { page: 'workflows', id: key })).toBe(zh['term.workflow'])
-    expect(routeLabel(translator(en), { page: 'workflows', id: key })).toBe(en['term.workflow'])
-    expect(parseRoute({ page: 'workflows', id: '  bad  ' })).toEqual({ page: 'workflows' })
-    expect(parseRoute({ page: 'workflows', id: key })).toEqual({ page: 'workflows', id: key })
+  await remount(en)
+  expect(tab(en['tab.workflows']).getAttribute('aria-selected')).toBe('true')
+  expect(text()).toContain('Code Review Flow')
+  expect(text()).toContain(en['workflow.status.approved'])
 
-    await mount(zh)
-    await click(tab(zh['tab.workflows']))
-    expect(tab(zh['tab.workflows']).getAttribute('aria-selected')).toBe('true')
-    await click('Code Review Flow')
-    expect(text()).toContain('review-flow')
-    expect(text()).toContain(sha)
-
-    await remount(en)
-    expect(tab(en['tab.workflows']).getAttribute('aria-selected')).toBe('true')
-    expect(text()).toContain('Code Review Flow')
-    expect(text()).toContain(en['workflow.status.approved'])
-
-    await click(find(en['workflow.backToList']))
-    expect(text()).toContain(en['workflow.selectHint'])
-  })
-}
+  await click(find(en['workflow.backToList']))
+  expect(text()).toContain(en['workflow.selectHint'])
+})
